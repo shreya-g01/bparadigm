@@ -84,12 +84,16 @@ def _normalise(frame: pd.DataFrame) -> pd.DataFrame:
         if source in df.columns and target not in df.columns
     }
     df = df.rename(columns=renames)
-    if "topic_label" in df:
-        readable_topics = df["topic_label"].replace("", pd.NA)
+    # Notebook 08 writes human-readable topics as `topic_name`; the exported
+    # reddit_enriched.csv calls the same column `topic_label`. Accept both.
+    label_column = next((c for c in ("topic_label", "topic_name") if c in df), None)
+    if label_column:
+        readable_topics = df[label_column].replace("", pd.NA)
         if "topic" in df:
-            df["topic"] = readable_topics.fillna(
-                df["topic"].map(lambda value: f"Topic {value}" if pd.notna(value) else "Unclassified")
-            )
+            # Posts BERTopic could not place (topic -1) and posts in topics the
+            # team did not name (spam, automated threads) get readable buckets
+            # instead of raw ids such as "Topic -1" or "Topic 29".
+            df["topic"] = readable_topics.fillna(df["topic"].map(_unnamed_topic_label))
         else:
             df["topic"] = readable_topics
     defaults = {
@@ -104,6 +108,10 @@ def _normalise(frame: pd.DataFrame) -> pd.DataFrame:
     for column, value in defaults.items():
         if column not in df:
             df[column] = value
+        elif column != "confidence":
+            # Missing cells would otherwise become the strings "nan"/"None"
+            # or break sorting of the sidebar filter options.
+            df[column] = df[column].where(df[column].notna(), value).astype(str)
     if "date" not in df:
         df["date"] = pd.date_range(end=pd.Timestamp.today(), periods=len(df), freq="D")
     date_values = pd.to_numeric(df["date"], errors="coerce")
@@ -117,13 +125,30 @@ def _normalise(frame: pd.DataFrame) -> pd.DataFrame:
     return df[list(defaults) + ["date"]]
 
 
+NO_TOPIC = "No clear topic"
+OTHER_TOPICS = "Other (unnamed topics)"
+UNNAMED_TOPICS = {NO_TOPIC, OTHER_TOPICS, "Unclassified"}
+
+
+def _unnamed_topic_label(value) -> str:
+    if pd.isna(value):
+        return "Unclassified"
+    try:
+        return NO_TOPIC if int(value) == -1 else OTHER_TOPICS
+    except (TypeError, ValueError):
+        return OTHER_TOPICS
+
+
 def load_dashboard_data() -> DashboardData:
+    # Only full pipeline outputs are accepted. Sample extracts (e.g. the
+    # 50-post sentiment_baseline_results.csv / recent_voice.csv) are never
+    # used as the analysis dataset; with no output, clearly labelled demo
+    # rows are shown instead (mode == "demo").
     candidates = [
         PROJECT_ROOT / "raw_data" / "processed" / "reddit_enriched.csv",
         PROJECT_ROOT / "reddit_enriched.csv",
         PROJECT_ROOT / "bparadigm" / "raw_data" / "processed" / "reddit_enriched.csv",
         PROJECT_ROOT / "bparadigm" / "reddit_enriched.csv",
-        PROJECT_ROOT / "sentiment_baseline_results.csv",
         PROJECT_ROOT / "raw_data" / "processed" / "reviews_analyzed.csv",
         PROJECT_ROOT / "data" / "processed" / "reviews_analyzed.csv",
     ]

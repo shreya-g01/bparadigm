@@ -18,7 +18,9 @@ TWEETEVAL_TEST = RAW_DATA / "tweeteval" / "sentiment_test.csv"
 
 # --- reddit ---
 REDDIT_DIR       = RAW_DATA / "reddit"
-REDDIT_RAW       = REDDIT_DIR / "reddit_sentiment.csv"
+REDDIT_ARCHIVE_CSV = REDDIT_DIR / "reddit_raw.csv"                 # notebook 07 -> run_preprocessing.py
+REDDIT_CLEAN     = PROCESSED / "reddit" / "reddit_clean.csv"      # run_preprocessing.py -> predict.py
+REDDIT_RAW       = REDDIT_DIR / "reddit_sentiment.csv"            # predict.py -> notebook 08
 REDDIT_PROCESSED = REDDIT_DIR / "reddit_processed"
 REDDIT_BRAND     = REDDIT_PROCESSED / "reddit_brand.csv"
 REDDIT_TOPICS    = REDDIT_PROCESSED / "reddit_topics.csv"

@@ -10,3 +10,14 @@ primaryColor = "#3A8DA8"
 backgroundColor = "#EAF6FB"
 secondaryBackgroundColor = "#D9EEF7"
 textColor = "#17324D"
+
+[server]
+# Uploaded CSVs are analysed through the API (max 5,000 rows per file);
+# 10 MB comfortably covers that and stops oversized uploads early.
+maxUploadSize = 10
+
+[client]
+# Show exception type and a generic message in the browser; full tracebacks
+# go to the server log. Set STREAMLIT_CLIENT_SHOW_ERROR_DETAILS=full locally
+# for debugging.
+showErrorDetails = "type"

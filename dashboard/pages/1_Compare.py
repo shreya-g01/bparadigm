@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# Streamlit only puts dashboard/ on sys.path. Add the repo root so this page
+# also works when it is opened directly (fresh server, refresh, shared link).
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import plotly.express as px
 import streamlit as st
 
-from dashboard.components.page_shell import (
+from dashboard.components.page_shell import (  # noqa: E402
     CHART_CONFIG,
     SKY,
     configure_page,

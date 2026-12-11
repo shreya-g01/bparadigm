@@ -46,3 +46,25 @@ secrets.toml
 
 # User defined extras
 # Complete to your desire
+
+# Fine-tuning checkpoints (notebooks/fine_tuning_model.ipynb)
+notebooks/minilm_ft/
+
+# --- Added during reconciliation with the brandparadigm repository ---
+*.credentials.json
+*.secrets.json
+.vscode/
+.idea/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+mlruns/
+wandb/
+htmlcov/
+.venv/
+venv/
+
+# *.json above ignores credentials files; these JSON files are configuration
+# and must stay in the repository.
+!.devcontainer/devcontainer.json
+!configs/*.json

@@ -1,0 +1,2002 @@
+diff --git a/.gitignore b/.gitignore
+index de3a5175..5e82ae85 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -49,3 +49,22 @@ secrets.toml
+ 
+ # Fine-tuning checkpoints (notebooks/fine_tuning_model.ipynb)
+ notebooks/minilm_ft/
++
++# --- Added during reconciliation with the brandparadigm repository ---
++*.credentials.json
++*.secrets.json
++.vscode/
++.idea/
++.pytest_cache/
++.ruff_cache/
++.mypy_cache/
++mlruns/
++wandb/
++htmlcov/
++.venv/
++venv/
++
++# *.json above ignores credentials files; these JSON files are configuration
++# and must stay in the repository.
++!.devcontainer/devcontainer.json
++!configs/*.json
+diff --git a/Makefile b/Makefile
+index 57c32ae3..deb267c6 100644
+--- a/Makefile
++++ b/Makefile
+@@ -34,6 +34,46 @@ clean:
+ test_structure:
+ 	@bash tests/test_structure.sh
+ 
++#======================#
++#    Pipeline steps    #
++#======================#
++# Each target runs one script; see PROJECT_COMPLETION_GUIDE.md for details.
++
++data_download:          ## TweetEval (+ Amazon if a URL is configured)
++	python scripts/download_datasets.py
++
++data_prepare:           ## Amazon reviews -> train.csv / test.csv
++	python scripts/prepare_dataset.py
++
++train_baseline:         ## TF-IDF + logistic regression (seconds)
++	python scripts/train_sentiment.py
++	python scripts/evaluate_baseline.py
++
++evaluate_minilm:        ## fine-tuned MiniLM on the Amazon test split (minutes)
++	python scripts/evaluate_transformer.py
++
++train_roberta_smoke:    ## RoBERTa pipeline check (downloads ~500 MB base model)
++	python scripts/train_roberta.py --profile smoke_test
++
++reddit_preprocess:      ## Reddit archive CSV -> cleaned posts
++	python scripts/run_preprocessing.py
++
++reddit_sentiment:       ## cleaned posts -> MiniLM sentiment
++	python scripts/predict.py
++
++topics:                 ## BERTopic topic discovery (downloads ~90 MB embedder)
++	python scripts/run_topic_discovery.py
++
++insights:               ## brand / topic sentiment tables from reddit_enriched.csv
++	python scripts/build_insights.py
++
++register_models:        ## record metadata for the existing baseline and MiniLM models
++	python scripts/register_model.py baseline
++	python scripts/register_model.py minilm
++
++test_cov:
++	python -m pytest --cov=bparadigm --cov=api --cov-report=term-missing
++
+ #======================#
+ #          API         #
+ #======================#
+diff --git a/PROJECT_COMPLETION_GUIDE.md b/PROJECT_COMPLETION_GUIDE.md
+index 98e12d80..f572ca1f 100644
+--- a/PROJECT_COMPLETION_GUIDE.md
++++ b/PROJECT_COMPLETION_GUIDE.md
+@@ -1,44 +1,73 @@
+ # BrandParadigm — Project Completion Guide
+ 
+-This guide explains what is in the project, what each model file is, which
+-files are still missing, and exactly how to create them and run everything on
+-Windows. It is written for someone who has not generated ML models before.
++This guide explains what is in the project, how each stage of the pipeline
++works, which parts still need your action, and exactly how to run everything
++on Windows. It is written for someone who has not generated ML models before.
+ 
+ ---
+ 
+ ## 0. Status at a glance
+ 
+-### Done (already in this folder)
++The intended pipeline is **Data collection → Text cleaning → Sentiment
++(RoBERTa) → Topic discovery (BERTopic) → Insights dashboard**, plus
++continuous learning. Every stage now has working code in this folder.
+ 
+-- **Baseline model, regenerated and verified:** `models/baseline/model.joblib`, plus `metrics.json` and `tweeteval_metrics.json`. It was rebuilt from your `raw_data/Amazon_Reviews.csv` with `scripts/train_sentiment.py`. Every number matches the original notebooks exactly: vocabulary 110,597; test accuracy 0.9523; macro-F1 0.9403; confusion matrix [[2743, 89], [98, 987]]; TweetEval macro-F1 0.6234.
+-- **Fine-tuned transformer:** `models/sentiment/ft_model/` (your checkpoint from 21 July 2026), plus `models/sentiment/metrics.json`. Verified to reproduce the notebook's test accuracy 0.9660 / macro-F1 0.9574.
+-- **All datasets you provided:** `raw_data/Amazon_Reviews.csv`; `raw_data/processed/amazon_clean.csv`, `train.csv`, `test.csv` (the scripts regenerate these byte for byte from the raw file); `raw_data/tweeteval/sentiment_train.csv`, `sentiment_validation.csv`, `sentiment_test.csv`.
+-- **The dashboard's research data:** `raw_data/processed/reddit_enriched.csv` (2,453 Reddit posts) and `recent_voice.csv`.
+-- **Topic results table:** `raw_data/processed/topic_results.csv`, restored from Git history.
+-- **Code:** all source code, the API, the dashboard (7 pages), 11 notebooks and 141 tests, corrected and passing (section 14).
++| Stage | Code | State |
++|---|---|---|
++| 1. Data collection | `scripts/download_datasets.py`, `bparadigm/reddit_loader.py`, notebook 07 | Working. Amazon + TweetEval present; Reddit archive optional (5.6 GB) |
++| 2. Text cleaning | `bparadigm/sentiment.py` (`clean_text`), `bparadigm/preprocessing.py`, `scripts/run_preprocessing.py` | Working |
++| 3a. Sentiment: baseline | `bparadigm/baseline.py`, `scripts/train_sentiment.py` | Trained, verified, served by the API |
++| 3b. Sentiment: MiniLM | `bparadigm/sentiment_transformer.py`, `scripts/train_minilm.py`, `scripts/evaluate_transformer.py` | Trained (your checkpoint), verified |
++| 3c. Sentiment: **RoBERTa** | `bparadigm/roberta/`, `scripts/train_roberta.py`, `scripts/evaluate_roberta.py` | **Code complete and tested with a tiny offline model. Real training pending** (section 5) |
++| 4. Topic discovery: **BERTopic** | `bparadigm/topic_model.py`, `scripts/run_topic_discovery.py` | **Code complete and tested offline. Research results present; saved model pending** (section 6) |
++| 4b. Business categories (LR vs **DistilBERT**) | `bparadigm/topic_classifier.py`, `scripts/train_topic_classifier.py` | **Code complete and tested. Blocked on labelled data** (section 8) |
++| 5. Insights | `bparadigm/analytics.py`, `scripts/build_insights.py` | Working; outputs generated from your data, identical to notebook 09 |
++| API + dashboard | `api/fast.py`, `dashboard/` | Working, connected to the pipeline outputs and the model registry |
++| Continuous learning | `bparadigm/run_metadata.py`, `models/registry.jsonl` | Run metadata recorded for every training run; baseline + MiniLM registered. No automatic retraining (by design) |
+ 
+ ### Still requires your action
+ 
+-| # | What | Needed for | Time |
++| # | What | Why it is not done | Time / size |
+ |---|---|---|---|
+-| 1 | Set up Python on your laptop (section 9) | Running anything | 10 min |
+-| 2 | Optional: rebuild the topic model | Only to redo the topic research; the dashboard does not need it | several hours, 5.6 GB download |
+-| 3 | Decide the open questions in section 15 | Research consistency | — |
++| 1 | Set up Python on your laptop (section 13) | — | 10 min |
++| 2 | Train RoBERTa (section 5) | Needs your approval to download the 500 MB base model and hours of CPU (or a GPU) | smoke test ~10 min; full run several hours |
++| 3 | Fit and save the BERTopic model (section 6) | Needs your approval to download the 90 MB embedding model | ~5 min |
++| 4 | Label posts with the 7 business categories (section 8) | Labels must come from people; none exist | 2–4 hours of labelling |
++| 5 | Decide the open questions in section 19 | Research choices | — |
+ 
+ ## 1. What each folder contains
+ 
+ | Path | What it is |
+ |---|---|
+-| `bparadigm/` | The project's Python library: file paths (`paths.py`), settings (`config/settings.py`), text cleaning and baseline predictions (`sentiment.py`), dataset preparation (`preprocessing.py`), baseline training and evaluation (`baseline.py`), transformer predictions (`sentiment_transformer.py`), Reddit archive reader (`reddit_loader.py`), model download for hosting (`model_store.py`). `utils.py` and `topic_model.py` are empty placeholders from the original project. |
+-| `api/fast.py` | The FastAPI backend. It loads `models/baseline/model.joblib` and answers prediction requests. |
+-| `dashboard/` | The Streamlit app. `Home.py` is the start page; `pages/` holds Compare, Topics, Trends, Alerts, Reports and Live Analysis; `components/` holds shared code (data loading, charts, API client). |
+-| `scripts/` | Command-line versions of the pipeline steps (section 8). |
++| `bparadigm/` | The project's Python library (table below). |
++| `api/fast.py` | The FastAPI backend: baseline sentiment, pipeline result tables, model registry, optional topics/categories. |
++| `dashboard/` | The Streamlit app. `Home.py` is the start page; `pages/` holds Compare, Topics, Trends, Alerts, Reports and Live Analysis; `components/` holds shared code. |
++| `scripts/` | Command-line versions of every pipeline step (section 12). |
++| `configs/` | Settings files (YAML) for RoBERTa, MiniLM retraining, BERTopic and the topic classifier; the curated topic names from notebook 08. |
+ | `notebooks/` | The research notebooks, numbered in the order they were run. |
+-| `raw_data/` | Datasets. `raw_data/processed/` holds cleaned/derived files; raw inputs sit directly in `raw_data/` or a sub-folder. |
+-| `models/` | Trained models: `baseline/` (TF-IDF + Logistic Regression) and `sentiment/ft_model/` (fine-tuned MiniLM). |
++| `raw_data/` | Datasets. `raw_data/processed/` holds cleaned/derived files and the result tables. |
++| `models/` | Trained models, each with `run_metadata.json`, plus `registry.jsonl`. |
++| `docs/` | `topic_classifier.md` (labelling guide) and `original_design/` (the plans from the `brandparadigm` repository, with a status table). |
+ | `tests/` | Automated tests (`python -m pytest`). |
+-| `.streamlit/config.toml` | Dashboard theme and upload limit. |
+-| `requirements*.txt` | Package lists (section 9). |
++| `.devcontainer/`, `.env.sample` | Optional Codespaces setup; settings template. |
++| `requirements*.txt` | Package lists (section 13). |
++
++**Library modules (`bparadigm/`)**
++
++| Module | Pipeline stage | What it does |
++|---|---|---|
++| `paths.py`, `config/settings.py` | all | File locations; settings from environment / `.env` |
++| `utils.py` | all | Logging, seeding, JSON/YAML helpers |
++| `reddit_loader.py` | 1 | Reads the Reddit `.zst` archive |
++| `preprocessing.py`, `sentiment.py` | 2, 3 | Cleaning, Amazon split; baseline predictions |
++| `baseline.py` | 3 | Baseline training and evaluation |
++| `sentiment_transformer.py` | 3 | MiniLM predictions |
++| `roberta/` | 3 | Transformer training (RoBERTa, MiniLM retraining, DistilBERT), evaluation, inference |
++| `topic_model.py` | 4 | BERTopic corpus, fitting, naming, saving, loading, topic assignment |
++| `topic_classifier.py` | 4b | Business-category classifier (scikit-learn and DistilBERT) |
++| `analytics.py` | 5 | Brand and topic sentiment tables |
++| `run_metadata.py` | learning | Run metadata and model registry |
++| `model_store.py` | hosting | Downloads the baseline model for hosted deployments |
+ 
+ ---
+ 
+@@ -70,7 +99,7 @@ scikit-learn models.
+ 
+ ## 3. How `model.joblib` was made (the research pipeline)
+ 
+-Your notebooks did this in five steps. The scripts in section 10 repeat them
++Your notebooks did this in five steps. The scripts in section 14 repeat them
+ with identical settings.
+ 
+ | Step | Notebook | Script | Input | Output |
+@@ -91,67 +120,203 @@ with identical settings.
+ - **Original results:** test accuracy 0.952, macro-F1 0.940 (the "always say Negative" floor is 0.723); on TweetEval tweets macro-F1 0.623, a generalisation gap of 0.317.
+ 
+ No errors were found in the training logic. The only fixes were missing
+-scripts and broken file paths (section 14).
++scripts and broken file paths (section 18).
++
++---
++
++## 4. The fine-tuned transformer: MiniLM (`models/sentiment/ft_model/`)
++
++`notebooks/fine_tuning_model.ipynb` fine-tunes **MiniLM**
++(`nreimers/MiniLM-L6-H384-uncased`, 22 million parameters), a smaller relative
++of BERT/RoBERTa chosen to run on a laptop CPU. This is the model behind the
++research sentiment labels. RoBERTa (section 5) is the originally planned
++model; its code is now in the project but it has not been trained.
++
++- **What is in the folder:** `config.json` (6 layers, 2 labels), `model.safetensors` (91 MB of learned weights), `tokenizer.json` + `tokenizer_config.json`, `training_args.bin` (the training settings) and `run_metadata.json` (section 9).
++- **Training data:** the same `raw_data/processed/train.csv` as the baseline, 3 epochs, 256-token limit, learning rate 5e-5, batch 16, 100 warm-up steps.
++- **Used by:** `scripts/predict.py` (the default `--backend minilm`) to score Reddit posts. **Not** used by the API or the dashboard.
++- **Verified:** `python scripts/evaluate_transformer.py` gives accuracy 0.9660 and macro-F1 0.9574 on the test split, identical to the notebook.
++- **Retraining (new):** `python scripts/train_minilm.py` repeats the notebook with the same settings (`configs/minilm_sentiment_config.yaml`). It writes to `models/sentiment_retrained/ft_model` and refuses to overwrite your verified model unless you pass `--overwrite`. Needs a 90 MB download and about 1–2 hours on a CPU. `--profile smoke_test` checks the pipeline in minutes (not a usable model).
++
++**Findings to know about (nothing was changed):**
++
++1. **This checkpoint did not produce the dashboard's Reddit sentiment labels.** Re-scoring the 2,453 posts with it gives the same label for about 73% of them. The dashboard labels most likely came from an earlier fine-tuning run. The dashboard still shows the original research labels.
++2. **Token limit:** training used 256 tokens, while `sentiment_transformer.py` reads up to 512 (accuracy 0.9660 vs 0.9671 on the test set).
++3. The notebook selects the best epoch on the test set, which makes the reported test score slightly optimistic. `train_minilm.py` keeps this behaviour so that results stay comparable.
++4. `sentiment_transformer.py` does not clean text itself. In the pipeline this makes no difference, because `scripts/run_preprocessing.py` cleans Reddit posts first and `train.csv` was cleaned before training.
+ 
+ ---
+ 
+-## 4. The fine-tuned transformer (`models/sentiment/ft_model/`)
++## 5. RoBERTa sentiment model (`bparadigm/roberta/`)
++
++**Where it came from:** the `brandparadigm` repository (14 July), where it
++was never trained. It has been moved into this project and fixed:
+ 
+-The project brief calls it "RoBERTa", but `notebooks/fine_tuning_model.ipynb`
+-fine-tunes **MiniLM** (`nreimers/MiniLM-L6-H384-uncased`, 22 million
+-parameters), a smaller relative of BERT/RoBERTa chosen to run on a laptop CPU.
+-No RoBERTa model was ever trained or used in either of the team's repositories.
++- **transformers 5 fix:** the original code passed `warmup_ratio` to the trainer, which transformers 5 no longer accepts (it crashed). The ratio is now passed in the supported way, with the same effect.
++- **Data:** it now trains on the project's own `train.csv` / `test.csv` (the same data as the baseline and MiniLM, so all three can be compared) instead of the "Amazon Review Polarity" dataset that neither repository has.
++- **Cleaning:** shared `clean_text` plus HTML stripping (RoBERTa only; the verified models are unchanged).
++- **Labels:** 0 = Negative, 1 = Positive; TweetEval neutral rows are dropped before evaluation.
++- **Records:** every run writes `run_metadata.json` and a registry entry.
+ 
+-- **What is in the folder:** `config.json` (architecture: 6 layers, 2 labels), `model.safetensors` (the learned weights, 91 MB), `tokenizer.json` + `tokenizer_config.json` (how text is split into tokens), and `training_args.bin` (the training settings, kept as a record; the code never loads it).
+-- **Training data:** the same `raw_data/processed/train.csv` as the baseline, 3 epochs, 256-token limit.
+-- **Used by:** `scripts/predict.py`, which scores Reddit posts. **Not** used by the API or the dashboard.
+-- **Verified:** `python scripts/evaluate_transformer.py` gives accuracy 0.9660 and macro-F1 0.9574 on the test split, identical to the notebook. Results are in `models/sentiment/metrics.json`.
+-- **Needs:** `requirements_ml.txt` (PyTorch, transformers 5.14 or newer). The full test set takes about 2–5 minutes on a CPU.
++**Tested:** the full train → save → evaluate → predict cycle runs in the test
++suite with a tiny randomly initialised RoBERTa built in memory (no download).
++That proves the code works; it says nothing about the accuracy of a real
++RoBERTa. **No RoBERTa results exist yet.**
++
++**To train it** (needs `requirements_ml.txt`; first run downloads
++`cardiffnlp/twitter-roberta-base-sentiment`, about 500 MB, into the Hugging
++Face cache in your user folder):
++
++```powershell
++python scripts/train_roberta.py --profile smoke_test   # ~200 reviews, 1 epoch: checks everything works (minutes)
++python scripts/train_roberta.py --profile full          # real model: GPU recommended, several hours on CPU
++python scripts/evaluate_roberta.py                      # Amazon test split
++python scripts/evaluate_roberta.py --dataset tweeteval  # out-of-domain check
++python scripts/predict.py --backend roberta             # score Reddit posts with RoBERTa
++```
+ 
+-**Two findings to know about (nothing was changed):**
++Output: `models/sentiment_roberta/` (model, tokenizer, `metrics.json`,
++`evaluation_report.json`, `training_history.json`, `run_metadata.json`).
++Settings: `configs/roberta_sentiment_config.yaml`. Disk: about 500 MB cache
++plus about 1 GB for the trained model and checkpoints.
+ 
+-1. **This checkpoint did not produce the dashboard's Reddit sentiment labels.** Re-scoring the 2,453 posts in `reddit_enriched.csv` with it gives the same label for only about 73% of them. The baseline model matches 66%, and the compressed int8 version 74%. Notebook 08 logged its run at 10:03 on 21 July 2026, while this checkpoint was saved at 14:47 the same day. The dashboard labels most likely came from an **earlier fine-tuning run** of the same notebook: each run gives a slightly different model, and the disagreements are mostly on ambiguous posts such as questions and comparisons. The dashboard still shows the original research labels.
+-2. **Token limit:** training used 256 tokens, while `bparadigm/sentiment_transformer.py` (used by `scripts/predict.py`) reads up to 512. On the test set the difference is small (accuracy 0.9660 at 256 vs 0.9671 at 512).
++**How the models relate:** RoBERTa and MiniLM do the **same** job (binary
++sentiment) and are alternatives. DistilBERT is **not** a RoBERTa alternative:
++in the design it is a candidate for the business-category classifier
++(section 8).
+ 
+-Also unchanged: the notebook selects the best epoch on the test set
+-(`eval_dataset=test_ds`, `load_best_model_at_end=True`), which makes the
+-reported test score slightly optimistic.
++---
+ 
+-## 5. BERTopic and the topic model (`models/topic_model/`)
++## 6. BERTopic topic discovery (`bparadigm/topic_model.py`)
+ 
+ BERTopic groups posts that talk about the same thing (for example "Galaxy Fold
+-launch & delay") by turning each post into an embedding with a sentence
+-model (`all-MiniLM-L6-v2`), clustering them, and describing each cluster by
+-its most typical words. `notebooks/08_topic_modelling.ipynb` found 39 topics
+-in 2,453 posts; your team named the useful ones.
++launch & delay"): each post becomes an embedding from a sentence model
++(`all-MiniLM-L6-v2`), similar posts are clustered, and each cluster is
++described by its most typical words. Notebook 08 found 39 topics in 2,453
++posts; your team named 31 useful ones.
++
++The notebook's code is now a reusable module and script, with the same
++settings (`configs/topic_model_config.yaml`): the same Apple/Samsung keyword
++filter, 30-character minimum, duplicate removal, UMAP / CountVectorizer /
++`min_topic_size=15`. It adds model saving and loading, topic naming, and
++topic assignment for new text (used by the API when enabled).
++
++- **Research record kept:** `raw_data/processed/topic_results.csv` (from notebook 08) is never overwritten. New runs write to `raw_data/processed/topic_discovery/`.
++- **Topic names:** topic numbers change every time the model is fitted, so names belong to one saved model. The notebook's names are kept in `configs/topic_names_notebook08.json` for reference. A new run uses automatic names (top words) and writes `topic_names_template.json` for you to edit; then rerun with `--names`.
++- **Tested:** BERTopic is fitted, saved, reloaded and used for prediction in the tests, using a small offline embedder instead of `all-MiniLM-L6-v2`.
++- **Pending:** the saved model in `models/topic_model/` (the notebook saved it on the original laptop only).
++
++**To create it** (needs `requirements_ml.txt`; first run downloads
++`all-MiniLM-L6-v2`, about 90 MB; fitting takes a few minutes on a CPU):
++
++```powershell
++# re-model the notebook-08 corpus already in the project:
++python scripts/run_topic_discovery.py --input raw_data/processed/reddit_enriched.csv
++# or, after the full Reddit pipeline (section 11):
++python scripts/run_topic_discovery.py
++```
++
++Outputs: `models/topic_model/` (model, `topic_names.json`,
++`run_metadata.json`) and in `raw_data/processed/topic_discovery/`:
++`reddit_brand.csv`, `reddit_topics.csv`, `topic_info.csv`,
++`topic_results.csv`, `topic_names_template.json`. A new fit will not match
++the notebook exactly (BERTopic results vary between machines and library
++versions), so check `topic_info.csv` before naming topics.
+ 
+-- **Needed by the dashboard?** No. The dashboard reads the finished results (`topic` and `topic_label` columns in `reddit_enriched.csv`). The topic model is only needed to redo the research.
+-- **To rebuild it** you need the whole Reddit pipeline (section 7, Reddit row) plus `requirements_ml.txt`.
+-- **Note:** 992 of 2,453 posts have no topic label (662 BERTopic outliers plus topics the team judged not useful). The dashboard currently shows them as "Topic -1", "Topic 29" etc.; whether to hide them or group them as "Unclassified" is your decision.
++To show topics in the API's `/analyze`, set `API_ENABLE_TOPIC_MODEL=true` in
++`.env` and restart the API.
+ 
+ ---
+ 
+-## 6. Artifact inventory
++## 7. Insights: brand and topic sentiment (`bparadigm/analytics.py`)
+ 
+-Status codes: **1** present and complete · **2** present, corrected · **3** missing, can be generated from project files · **4** missing, needs an external download · **5** missing, needs your input · **6** not required for the local app.
++Notebook 09 joined sentiment with topics. `scripts/build_insights.py` does the
++same and writes the tables the dashboard and API show:
++
++```powershell
++python scripts/build_insights.py
++```
++
++| File (in `raw_data/processed/`) | Contents |
++|---|---|
++| `brand_results.csv` | Positive share per brand: Apple 53.8% (1,090 posts), Samsung 55.8% (1,243) |
++| `topic_sentiment.csv` | Positive share per named topic with at least 25 posts |
++| `topic_brand_sentiment.csv` | The same per topic and brand, for topics discussed for both brands |
++
++These were generated from your `reddit_enriched.csv` in this pass, and they
++match the numbers printed in notebook 09 exactly (also checked by a test).
++After a new topic run: `python scripts/build_insights.py --topics
++raw_data/processed/topic_discovery/reddit_topics.csv --out-dir
++raw_data/processed/topic_discovery`.
++
++---
+ 
+-| Artifact | Status | Needed by | Source |
++## 8. Business-category classifier (`bparadigm/topic_classifier.py`)
++
++The original design planned a third model that sorts posts into seven
++business categories (Product Quality, Battery, Customer Service, Delivery,
++Pricing, Features, Design), comparing logistic regression with DistilBERT.
++
++- **Code:** complete. It validates the labelled file, makes a stratified 80/20 split, trains both candidates, picks the one with the better macro-F1 (`models/topic_classifier/selection.json`), records metadata, and serves predictions (the API fills `category` once a model exists).
++- **Why it is not trained:** there is no data labelled with these categories, and BERTopic topics do not map onto them one-to-one. Labels must come from people. No labels were generated.
++- **Tested:** with a small synthetic test fixture inside the test suite only (never saved as data).
++
++**To complete it:** follow `docs/topic_classifier.md`. In short:
++
++```powershell
++python scripts/export_for_labelling.py --per-topic 15    # worksheet of real posts
++# fill the 'category' column in Excel, save as raw_data\labelled\topic_categories.csv
++python scripts/train_topic_classifier.py                 # scikit-learn (seconds)
++python scripts/train_topic_classifier.py --model both    # + DistilBERT (~250 MB download)
++```
++
++---
++
++## 9. Training-run metadata and model versions (continuous learning)
++
++Every training script now records its run. Beside each saved model it
++writes `run_metadata.json` with:
++
++- **Code version:** Git commit, branch, and whether there were uncommitted changes (empty when the folder is not a Git checkout, e.g. an unzipped copy).
++- **Library versions** (numpy, scikit-learn, torch, transformers, BERTopic …), Python version and operating system.
++- **Model configuration** and **training settings**.
++- **Datasets:** file path, size, number of rows used and a SHA-256 fingerprint, so you can tell whether the data changed between runs.
++- **Timestamps:** start, finish and duration (UTC).
++- **Metrics**, and a list of the saved files with their fingerprints.
++
++Each run also adds one line to `models/registry.jsonl`, the list of all model
++versions. See it with `http://localhost:8000/models`, in the dashboard
++(**Reports → Model versions**) or by opening the file.
++
++The two existing models were registered with
++`python scripts/register_model.py baseline` and `... minilm`. Their entries
++say `"provenance": "registered"`: they hold what can be read from the files
++(settings, metrics, hashes), and the timestamps are the file dates, not the
++original training time.
++
++**Retraining is always a command you run** (sections 4, 5, 6, 8, 14);
++nothing retrains automatically.
++
++---
++
++## 10. Artifact inventory
++
++| Artifact | State | Needed by | Source |
+ |---|---|---|---|
+-| `models/baseline/model.joblib` | 1 (regenerated, verified) | API, Live Analysis | `scripts/train_sentiment.py` |
+-| `models/baseline/metrics.json`, `tweeteval_metrics.json` | 1 (regenerated, verified) | Research record | `train_sentiment.py`, `evaluate_baseline.py` |
+-| `models/sentiment/ft_model/` | 1 (provided by you, verified) | `scripts/predict.py` | Fine-tuning notebook |
+-| `models/sentiment/metrics.json` | 1 (generated) | Research record | `scripts/evaluate_transformer.py` |
+-| `raw_data/Amazon_Reviews.csv` | 1 (provided by you) | Training | Hugging Face (section 7) |
+-| `raw_data/processed/amazon_clean.csv`, `train.csv`, `test.csv` | 1 (provided; regenerate identically) | Training/evaluation | `scripts/prepare_dataset.py` |
+-| `raw_data/tweeteval/sentiment_test.csv` | 1 | Evaluation | `scripts/download_datasets.py` |
+-| `raw_data/tweeteval/sentiment_train.csv`, `sentiment_validation.csv` | 1 (provided) | Not used by any notebook (TweetEval is evaluation-only) | TweetEval |
+-| `raw_data/processed/reddit_enriched.csv`, `recent_voice.csv` | 1 | Dashboard | Notebooks 07–09 |
+-| `raw_data/processed/topic_results.csv` | 1 (restored) | Research record | Notebook 08 |
+-| `models/topic_model/` | 4, 6 | Research only | Section 5 |
+-| `raw_data/reddit/RS_2019-04.zst` | 4, 6 | Research only | Section 7 |
+-| `raw_data/reddit/reddit_raw.csv`, `reddit_sentiment.csv`, `reddit_processed/*` | 3 (from the .zst), 6 | Research only | Notebooks 07–09 |
+-
+-## 7. Datasets
++| `models/baseline/model.joblib` + metrics + `run_metadata.json` | Present, verified | API, Live Analysis | `scripts/train_sentiment.py` |
++| `models/sentiment/ft_model/` + metrics + `run_metadata.json` | Present, verified | `scripts/predict.py` | Fine-tuning notebook / `scripts/train_minilm.py` |
++| `models/registry.jsonl` | Present (2 registered models) | Model versions | Training scripts, `register_model.py` |
++| `models/sentiment_roberta/` | **Not trained** (your approval needed) | `predict.py --backend roberta` | `scripts/train_roberta.py` |
++| `models/topic_model/` | **Not saved** (your approval needed) | Optional API topics | `scripts/run_topic_discovery.py` |
++| `models/topic_classifier/` | **Blocked: needs labelled data** | Optional API categories | `scripts/train_topic_classifier.py` |
++| `raw_data/Amazon_Reviews.csv`, `processed/{amazon_clean,train,test}.csv` | Present | Training | Section 11 |
++| `raw_data/tweeteval/*.csv` | Present | Evaluation | `scripts/download_datasets.py` |
++| `raw_data/processed/reddit_enriched.csv`, `recent_voice.csv` | Present | Dashboard | Notebooks 07–09 |
++| `raw_data/processed/topic_results.csv` | Present (research record) | Dashboard, API | Notebook 08 |
++| `raw_data/processed/brand_results.csv`, `topic_sentiment.csv`, `topic_brand_sentiment.csv` | Present (generated in this pass from your data) | Dashboard, API | `scripts/build_insights.py` |
++| `raw_data/reddit/RS_2019-04.zst` and its derived files | Not present (optional) | Redoing the Reddit research | Section 11 |
++
++## 11. Datasets
+ 
+ | Dataset | Present? | Purpose | Required action |
+ |---|---|---|---|
+@@ -169,7 +334,7 @@ consistent (`label` always equals `sentiment`). The Reddit data covers
+ 
+ **If you ever need `Amazon_Reviews.csv` again** (public, no account needed):
+ 
+-- **Automatic:** with your environment active (section 9), run `python scripts/download_datasets.py`. It saves the file to `raw_data/Amazon_Reviews.csv`, never overwrites existing files, and checks the row count.
++- **Automatic:** with your environment active (section 13), run `python scripts/download_datasets.py`. It saves the file to `raw_data/Amazon_Reviews.csv`, never overwrites existing files, and checks the row count.
+ - **Manual:** open https://huggingface.co/datasets/Data-Scientist-lucky/Amazon_Reviews, click **Files and versions**, click `Amazon_Reviews.csv`, click **download**, and move the file to `raw_data\Amazon_Reviews.csv` inside the project folder.
+ - **Check:** `python scripts/download_datasets.py --check` should say `21,214 rows; matches the notebooks`. A different count means a different version of the file. You can still train, but the results will not exactly match the original.
+ 
+@@ -177,27 +342,41 @@ consistent (`label` always equals `sentiment`). The Reddit data covers
+ (https://zenodo.org/record/3608135) contains `RS_2019-04.zst`. Check your free
+ disk space first (about 6 GB for the file). Place it at
+ `raw_data\reddit\RS_2019-04.zst`, then run notebook 07, `scripts/run_preprocessing.py`,
+-`scripts/predict.py` (needs the transformer), notebook 08 and notebook 09, in that order.
++`scripts/predict.py` (needs the transformer), `scripts/run_topic_discovery.py`
++(or notebook 08) and `scripts/build_insights.py --topics ...` (or notebook 09),
++in that order.
+ 
+ ---
+ 
+-## 8. Files generated automatically
+-
+-| Command | Creates |
+-|---|---|
+-| `python scripts/download_datasets.py` | `raw_data/Amazon_Reviews.csv`, `raw_data/tweeteval/sentiment_test.csv` |
+-| `python scripts/prepare_dataset.py` | `raw_data/processed/amazon_clean.csv`, `train.csv`, `test.csv` |
+-| `python scripts/train_sentiment.py` | `models/baseline/model.joblib`, `models/baseline/metrics.json` |
+-| `python scripts/evaluate_baseline.py` | `models/baseline/tweeteval_metrics.json` |
+-| `python scripts/evaluate_transformer.py` | `models/sentiment/metrics.json` (needs `requirements_ml.txt`) |
+-| `notebooks/fine_tuning_model.ipynb` | `models/sentiment/ft_model/` (and temporary checkpoints in `notebooks/minilm_ft/`, safe to delete) |
++## 12. Files generated automatically
+ 
+-Original files are never modified or overwritten by these scripts (only
+-their own outputs are refreshed when you re-run them).
++| Command | Creates | Needs |
++|---|---|---|
++| `python scripts/download_datasets.py` | `raw_data/Amazon_Reviews.csv`, `raw_data/tweeteval/sentiment_test.csv` | internet |
++| `python scripts/prepare_dataset.py` | `raw_data/processed/amazon_clean.csv`, `train.csv`, `test.csv` | — |
++| `python scripts/train_sentiment.py` | `models/baseline/model.joblib`, `metrics.json`, `run_metadata.json` | — |
++| `python scripts/evaluate_baseline.py` | `models/baseline/tweeteval_metrics.json` | — |
++| `python scripts/evaluate_transformer.py` | `models/sentiment/metrics.json` | ML extras |
++| `python scripts/train_minilm.py` | `models/sentiment_retrained/ft_model/` | ML extras, 90 MB download |
++| `python scripts/train_roberta.py` / `evaluate_roberta.py` | `models/sentiment_roberta/` | ML extras, 500 MB download |
++| `python scripts/run_preprocessing.py` | `raw_data/processed/reddit/reddit_clean.csv` | Reddit CSV from notebook 07 |
++| `python scripts/predict.py [--backend minilm\|roberta\|baseline]` | `raw_data/reddit/reddit_sentiment.csv` | a sentiment model |
++| `python scripts/run_topic_discovery.py` | `models/topic_model/`, `raw_data/processed/topic_discovery/*` | ML extras, 90 MB download |
++| `python scripts/build_insights.py` | `raw_data/processed/brand_results.csv`, `topic_sentiment.csv`, `topic_brand_sentiment.csv` | — |
++| `python scripts/export_for_labelling.py` | `raw_data/labelled/to_label.csv` | — |
++| `python scripts/train_topic_classifier.py` | `models/topic_classifier/` | labelled data |
++| `python scripts/register_model.py baseline\|minilm` | `run_metadata.json` for an existing model | — |
++
++The same steps are available as `make` targets (`make insights`, `make topics`
++…) on macOS/Linux. Scripts never overwrite your research files:
++`run_topic_discovery.py` writes to a sub-folder, `build_insights.py` refuses
++to replace `reddit_enriched.csv`, `train_minilm.py` refuses to replace the
++verified checkpoint, and `export_for_labelling.py` refuses to replace a
++worksheet.
+ 
+ ---
+ 
+-## 9. Setting up on Windows (PowerShell, VS Code)
++## 13. Setting up on Windows (PowerShell, VS Code)
+ 
+ 1. **Install Python 3.12** from https://www.python.org/downloads/ (tick **"Add python.exe to PATH"** in the installer). Versions 3.10–3.13 work; 3.12 is recommended.
+ 2. **Extract the ZIP** to a normal folder, e.g. `C:\Users\<you>\Projects\bparadigm-master`.
+@@ -227,7 +406,7 @@ their own outputs are refreshed when you re-run them).
+ 
+ 6. **Select the interpreter in VS Code:** Ctrl+Shift+P → "Python: Select Interpreter" → choose `.venv`. Notebooks use the same environment as their kernel.
+ 
+-7. **Optional, only for the transformer and topic model (1–3 GB):**
++7. **Optional, only for transformer training/evaluation, RoBERTa, BERTopic and the DistilBERT classifier (1–3 GB of packages, no models):**
+ 
+    ```powershell
+    pip install -r requirements_ml.txt
+@@ -238,14 +417,25 @@ Package files, for reference:
+ | File | Contains | Install when |
+ |---|---|---|
+ | `requirements.txt` | Core: pandas, scikit-learn, FastAPI, Streamlit, Plotly … | Always (included by the dev file) |
+-| `requirements_dev.txt` | Core + pytest, ruff, ipykernel | Local development (recommended) |
+-| `requirements_ml.txt` | torch, transformers, BERTopic … | Only for transformer / topic notebooks |
++| `requirements_dev.txt` | Core + pytest, pytest-cov, ruff, ipykernel | Local development (recommended) |
++| `requirements_ml.txt` | torch, transformers, datasets, BERTopic, PyYAML … | Transformer / RoBERTa / BERTopic / DistilBERT work |
+ | `dashboard/requirements.txt` | Dashboard-only subset | Only for hosting the dashboard on its own |
+ | `requirements_api.txt` | API-only subset | Only for the Docker image |
+ 
++**Docker is not required.** Everything above runs directly in the virtual
++environment. The `Dockerfile` only builds the API image for hosting.
++
++**Optional: Dev Container / Codespaces.** If you use GitHub Codespaces or the
++VS Code *Dev Containers* extension (which needs Docker Desktop), "Reopen in
++Container" uses `.devcontainer/devcontainer.json`: Python 3.11, the dev
++requirements installed, API and dashboard started automatically.
++
++**Optional: settings file.** `copy .env.sample .env` creates a settings file
++you can edit; every value in it is optional.
++
+ ---
+ 
+-## 10. Generating the baseline model
++## 14. Generating the baseline model
+ 
+ **The model is already in `models/baseline/`.** Run these only to rebuild it
+ (for example after changing the training data). With `(.venv)` active, in
+@@ -271,9 +461,12 @@ still works, but its numbers are your new reference.
+ The notebooks (01 → 05, in VS Code) do the same thing step by step if you
+ prefer to see the intermediate tables.
+ 
++Each run now also writes `models/baseline/run_metadata.json` and a line in
++`models/registry.jsonl` (section 9).
++
+ ---
+ 
+-## 11. Running the project locally
++## 15. Running the project locally
+ 
+ The API and the dashboard are two programs, so use **two terminals** (in VS
+ Code: the **+** button in the terminal panel). Activate the environment in
+@@ -296,7 +489,9 @@ streamlit run dashboard/Home.py
+ ```
+ 
+ Your browser opens http://localhost:8501. Always start it from the project
+-folder (so the theme in `.streamlit/config.toml` is used).
++folder (so the theme in `.streamlit/config.toml` is used). The **Reports**
++page now ends with "Latest model results" (brand and topic tables) and
++"Model versions".
+ 
+ **Terminal 3 (or either one, later): tests**
+ 
+@@ -304,17 +499,18 @@ folder (so the theme in `.streamlit/config.toml` is used).
+ python -m pytest -rs
+ ```
+ 
+-`-rs` lists skipped tests with the reason. With the models in place all 141
+-tests run; without `requirements_ml.txt` installed, the 3 transformer tests are
+-skipped ("could not import 'torch'"), which is expected.
++`-rs` lists skipped tests with the reason. With `requirements_ml.txt`
++installed, all 206 tests run. Without it, the tests that need PyTorch,
++transformers or BERTopic are skipped ("could not import …"); that is
++expected. `python -m pytest --cov=bparadigm --cov=api` adds a coverage report.
+ 
+ To stop a program: click its terminal and press Ctrl+C.
+ 
+ ---
+ 
+-## 12. Verifying that the model works
++## 16. Verifying that everything works
+ 
+-1. **Load it directly:**
++1. **Baseline model directly:**
+ 
+    ```powershell
+    python -c "from bparadigm.sentiment import predict; print(predict('fast delivery and the product is fantastic')); print(predict('absolutely the worst service I have ever had'))"
+@@ -322,52 +518,86 @@ To stop a program: click its terminal and press Ctrl+C.
+ 
+    Expected: `Positive` then `Negative`, each with a confidence.
+ 
+-2. **Through the API:** with Terminal 1 running, open http://localhost:8000/health. It should show `"loaded": true`. In http://localhost:8000/docs, open `POST /analyze` → *Try it out* → enter `{"text": "great prices and fast shipping"}` → *Execute*.
+-3. **In the dashboard:** Live Analysis → *Check model connection* → "Sentiment model online"; analyse a review; upload a CSV with a `text` column.
+-4. **Tests:** `python -m pytest -rs` shows no skipped real-model tests.
++2. **API:** with Terminal 1 running, open http://localhost:8000/health: the sentiment model shows `"loaded": true` and a `version_id`; `topic_model` and `topic_classifier` show why they are not loaded. Then open http://localhost:8000/insights/brands (Apple 53.8, Samsung 55.8) and http://localhost:8000/models (two registered models). In http://localhost:8000/docs try `POST /analyze` with `{"text": "great prices and fast shipping"}`.
++3. **Dashboard:** Live Analysis → *Check model connection* → "Sentiment model online"; Reports → the two new panels at the bottom.
++4. **Insights reproduce notebook 09:** `python scripts/build_insights.py` prints 2,453 posts, 55.0% positive.
++5. **Tests:** `python -m pytest -rs`.
+ 
+ ---
+ 
+-## 13. Troubleshooting
++## 17. Troubleshooting
+ 
+ | Message or symptom | Meaning | Fix |
+ |---|---|---|
+-| `Missing training data: raw_data\Amazon_Reviews.csv` | Dataset not downloaded | Section 7 |
+-| `download failed: ... 403` / no internet | Network or firewall blocks huggingface.co | Use the manual download in section 7 |
++| `Missing training data: raw_data\Amazon_Reviews.csv` | Dataset not downloaded | Section 11 |
++| `download failed: ... 403` / no internet | Network or firewall blocks huggingface.co | Manual download, section 11 |
+ | `Missing raw_data\processed\train.csv` | Preparation not run | `python scripts/prepare_dataset.py` |
+-| API `/health` → `"loaded": false`, "No model at …" | `model.joblib` not built | Section 10 |
+-| Dashboard: "API unreachable" | Terminal 1 (API) not running | Start it (section 11) |
+-| Dashboard: "artifact pending on API" | API running but no model | Section 10, then restart the API |
++| API `/health` → `"loaded": false`, "No model at …" | `model.joblib` not built | Section 14 |
++| `/health` → topic_model "disabled" | Normal: topics in the API are off by default | Section 6 (`API_ENABLE_TOPIC_MODEL=true`) |
++| `/health` → topic_model "No saved topic model" | Topic model not created yet | Section 6 |
++| `/health` → topic_classifier "needs labelled data" | Normal until section 8 is done | Section 8 |
++| `/insights/...` → 404 "has not been generated" | Insight table missing | `python scripts/build_insights.py` |
++| Reports: "Missing brand_results.csv" | Same | Same |
++| `ModuleNotFoundError: No module named 'torch'` / `'bertopic'` / `'yaml'` | ML extras not installed | `pip install -r requirements_ml.txt` |
++| `train_topic_classifier.py`: "No labelled category data" | Expected until you label posts | Section 8 |
++| "Topic names refer to ids … that this model does not have" | Names written for a different fit | Use the new run's `topic_names_template.json` |
++| `train_minilm.py`: "holds the verified model" | Protection against overwriting your checkpoint | Use another `--output-dir` |
++| Dashboard: "API unreachable" | Terminal 1 (API) not running | Section 15 |
+ | Dashboard: "Demo dataset active" | `reddit_enriched.csv` missing or moved | Put it back in `raw_data\processed\` |
+ | `ModuleNotFoundError: No module named 'bparadigm'` in a notebook | Package not installed in the kernel's environment | `pip install -e .` and select the `.venv` kernel |
+ | `Activate.ps1 cannot be loaded because running scripts is disabled` | PowerShell execution policy | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
+-| `InconsistentVersionWarning` when loading the model | Model saved with a different scikit-learn | Rebuild it in this environment (section 10) |
+-| `DIFF` lines after training | Different data file or library version | See section 10 |
++| `InconsistentVersionWarning` when loading the model | Model saved with a different scikit-learn | Rebuild it in this environment (section 14) |
+ | Port already in use | An old API/dashboard is still running | Close that terminal or press Ctrl+C there |
+ 
+ ---
+ 
+-## 14. What was changed in this completion pass
++## 18. What was changed in this pass (repository reconciliation)
+ 
+-- **Models:** `model.joblib` regenerated from your data and verified against every number in notebooks 03–05; your fine-tuned checkpoint installed at `models/sentiment/ft_model/` and verified against the notebook.
+-- **New, reproducible pipeline:** `bparadigm/preprocessing.py` and `bparadigm/baseline.py` contain the notebook 01–05 logic unchanged. `scripts/download_datasets.py`, `prepare_dataset.py` and `train_sentiment.py` (previously empty files), plus the new `evaluate_baseline.py` and `evaluate_transformer.py`, run it. `prepare_dataset.py` reproduces your original `amazon_clean.csv`, `train.csv` and `test.csv` byte for byte.
+-- **Notebook fix:** `notebooks/fine_tuning_model.ipynb` read `../raw_data/train.csv` (the wrong folder) and saved to `notebooks/minilm_ft` (not where the code loads from). It now uses `raw_data/processed/` and saves to `models/sentiment/ft_model/`. Training settings are unchanged.
+-- **API:** the model path now comes from one place (`bparadigm.sentiment.MODEL_PATH`); the "no model" message points to the training script.
+-- **Dependencies:** `requirements_dev.txt` adds `ipykernel` for VS Code notebooks; `requirements_ml.txt` requires transformers 5.14 or newer (the checkpoint's version).
+-- **Windows:** all project file reads/writes specify UTF-8.
+-- **Tests:** 141 tests, including integration tests on the real models.
++Files pushed by mistake to the `brandparadigm` repository were compared with
++this project file by file (the full table is in the reconciliation report).
+ 
+-Earlier passes fixed the API/dashboard contract, page crashes, the Reddit
+-loader, packaging and Docker; see `README.md`.
++**Brought in from `brandparadigm`:** the RoBERTa training code (fixed and
++adapted, `bparadigm/roberta/`), the run-metadata helpers (extended into
++`bparadigm/run_metadata.py`), logging/seed/IO helpers (`bparadigm/utils.py`),
++the dev-container file, useful `.gitignore` patterns, an adapted `.env.sample`,
++and the original design documents (`docs/original_design/`).
+ 
+-## 15. Decisions that are yours
++**Not brought in:** the duplicate 23 July dashboard push (older copies of
++files already here); three CSVs computed from the 50-post sample
++(`dashboard/data/brand_results.csv`, `topic_results.csv`,
++`sentiment_baseline_results.csv`), so that sample figures can never appear as
++results; empty package folders; a second Reddit loader; conflicting
++package/requirements files (`numpy<2.0` would break the baseline model).
+ 
+-Nothing below blocks running the project.
++**Newly written:** BERTopic module and script (from notebook 08), insights
++module and script (from notebook 09), business-category classifier with
++labelling worksheet, MiniLM retraining script, `predict.py --backend`, API
++endpoints `/models` and `/insights/{name}` plus optional topic/category
++filling, dashboard "Latest model results" (now reads pipeline outputs only)
++and "Model versions" panels, configs, 65 new tests (206 in total).
++
++**Fixed in existing code:** `dashboard/components/model_results.py` preferred
++`dashboard/data/` over the real pipeline outputs and was not shown anywhere;
++`dashboard/components/data.py` listed the 50-post sample file as a fallback
++dataset; the `/health` test was extended for the new `version_id` field.
++
++**Preserved:** no file was deleted; all research outputs, notebooks and
++models are unchanged (checked by SHA-256). Nothing was committed, pushed or
++deployed.
+ 
+-1. **Reddit labels vs the checkpoint (section 4):** either keep the dashboard's original labels and note that they come from an earlier fine-tuning run (current state), or re-score the Reddit posts with the provided checkpoint for consistency. Re-scoring can run on the 2,453 posts already in `reddit_enriched.csv` (topics stay as they are), but it would change the sentiment figures the dashboard reports.
+-2. **Token limit:** whether `scripts/predict.py` should use 256 tokens (as in training) instead of 512.
++Earlier passes fixed the baseline pipeline, the API/dashboard contract, page
++crashes, the Reddit loader, packaging and Docker; see `README.md`.
++
++## 19. Decisions that are yours
++
++Nothing below blocks running the project.
+ 
+-3. Whether to keep evaluating the fine-tuned model on the test set during training (section 4).
+-4. How to show posts without a topic name (section 5).
+-5. The brand rule counts any mention of "ios" as Apple.
+-6. Whether to evaluate the fine-tuned model on TweetEval as well (only the baseline is).
++1. **RoBERTa:** approve the 500 MB download and decide where to train (laptop smoke test, laptop full run, or a GPU machine) (section 5).
++2. **BERTopic:** approve the 90 MB download to create `models/topic_model/`; then decide whether the dashboard should keep the notebook-08 topics or switch to a new run.
++3. **Labelling** for the business-category classifier: who labels, and how many posts (section 8).
++4. **Reddit labels vs the checkpoint (section 4):** keep the original labels (current state) or re-score the posts with the provided checkpoint.
++5. **Token limit:** whether `scripts/predict.py` should use 256 tokens (as in training) instead of 512.
++6. Whether to keep evaluating on the test set during training (section 4).
++7. How to show posts without a topic name (currently "Topic -1", "Topic 29" …).
++8. The brand rule counts any mention of "ios" as Apple.
++9. Duplicate/empty notebooks: `08_reddit_loader.ipynb` is identical to `07_reddit_loader.ipynb` and `06_dashboard_testing.ipynb` is empty. Both were kept (nothing deleted); remove them if you agree.
+diff --git a/README.md b/README.md
+index 10bc8dc6..eeb4c430 100644
+--- a/README.md
++++ b/README.md
+@@ -7,8 +7,8 @@ Samsung) in an interactive dashboard built on historical Reddit data
+ 
+ > **New here or setting up on Windows?** Start with
+ > [`PROJECT_COMPLETION_GUIDE.md`](PROJECT_COMPLETION_GUIDE.md): what every
+-> file is, which data and models are missing, how to generate
+-> `models/baseline/model.joblib`, and exact PowerShell commands.
++> file is, how each pipeline stage runs, what is still pending, and exact
++> PowerShell commands. Docker is **not** needed to run the project locally.
+ 
+ **Public application:** not deployed yet. URLs will be added here once both
+ services are live and verified.
+@@ -25,9 +25,22 @@ services are live and verified.
+ 
+ | Component | What it does |
+ |---|---|
+-| Research pipeline (notebooks + scripts) | Cleans Amazon reviews and Reddit submissions, trains a TF-IDF + Logistic Regression baseline and a fine-tuned transformer, evaluates on a test split and TweetEval, predicts sentiment for Reddit posts, models topics with BERTopic, joins sentiment and topics |
+-| Dashboard (`dashboard/Home.py`) | Shows the processed research data (`raw_data/processed/reddit_enriched.csv`) and offers live analysis of new text through the API |
+-| API (`api/fast.py`) | Serves the baseline sentiment model over HTTP |
++| Research pipeline (notebooks + scripts) | Cleans Amazon reviews and Reddit submissions, trains a TF-IDF + Logistic Regression baseline and fine-tuned transformers (MiniLM; RoBERTa code ready), evaluates on a test split and TweetEval, predicts sentiment for Reddit posts, models topics with BERTopic, joins sentiment and topics into brand/topic insight tables |
++| Dashboard (`dashboard/Home.py`) | Shows the processed research data (`raw_data/processed/reddit_enriched.csv`) and the pipeline's result tables, lists model versions, and offers live analysis of new text through the API |
++| API (`api/fast.py`) | Serves the baseline sentiment model, the pipeline result tables and the model registry over HTTP; optionally adds BERTopic topics and business categories |
++
++**Pipeline at a glance**
++
++| Stage | Code | Status |
++|---|---|---|
++| 1. Data collection | `scripts/download_datasets.py`, `bparadigm/reddit_loader.py` | Working (Reddit archive is an optional 5.6 GB download) |
++| 2. Text cleaning | `bparadigm/sentiment.py::clean_text`, `bparadigm/preprocessing.py`, `scripts/run_preprocessing.py` | Working |
++| 3. Sentiment | Baseline `bparadigm/baseline.py`; MiniLM `bparadigm/sentiment_transformer.py`, `scripts/train_minilm.py`; RoBERTa `bparadigm/roberta/`, `scripts/train_roberta.py` | Baseline + MiniLM trained and verified; RoBERTa implemented and tested offline, **training pending** (500 MB download) |
++| 4. Topic discovery | `bparadigm/topic_model.py`, `scripts/run_topic_discovery.py` | Implemented and tested offline; research results in `topic_results.csv`; **saved model pending** (90 MB download) |
++| 4b. Business categories | `bparadigm/topic_classifier.py`, `scripts/train_topic_classifier.py` | Implemented and tested; **blocked on human-labelled data** (`docs/topic_classifier.md`) |
++| 5. Insights | `bparadigm/analytics.py`, `scripts/build_insights.py` | Working; reproduces notebook 09 |
++| API / dashboard | `api/fast.py`, `dashboard/` | Working |
++| Run metadata | `bparadigm/run_metadata.py`, `models/registry.jsonl` | Working; every training script records its run |
+ 
+ The dashboard always separates three kinds of data:
+ 
+@@ -44,17 +57,21 @@ BERTopic, FastAPI, Uvicorn, Streamlit, Plotly, Docker.
+ 
+ | Path | Purpose |
+ |---|---|
+-| `bparadigm/` | Library: paths, settings, baseline + transformer inference, Reddit loader, model download (`model_store.py`) |
++| `bparadigm/` | Library: paths, settings, baseline + transformer inference, Reddit loader, model download (`model_store.py`), `roberta/` (transformer training), `topic_model.py` (BERTopic), `topic_classifier.py`, `analytics.py`, `run_metadata.py`, `utils.py` |
++| `configs/` | YAML settings for RoBERTa, MiniLM retraining, BERTopic, the topic classifier; curated notebook-08 topic names |
++| `docs/` | `topic_classifier.md` (labelling guide); `original_design/` (plans from the brandparadigm repository, with a status table) |
++| `.devcontainer/` | GitHub Codespaces / VS Code Dev Container setup (optional) |
++| `.env.sample` | Template for local settings (copy to `.env`) |
+ | `api/fast.py` | FastAPI service (entry point `api.fast:app`) |
+ | `dashboard/Home.py`, `dashboard/pages/`, `dashboard/components/` | Streamlit app (entry point `dashboard/Home.py`) |
+ | `dashboard/requirements.txt` | Dependencies Streamlit Community Cloud installs |
+-| `scripts/` | Pipeline scripts: baseline (`download_datasets.py` → `prepare_dataset.py` → `train_sentiment.py` → `evaluate_baseline.py`) and Reddit (`run_preprocessing.py`, `predict.py`) |
++| `scripts/` | Pipeline scripts: baseline (`download_datasets.py` → `prepare_dataset.py` → `train_sentiment.py` → `evaluate_baseline.py`), transformers (`evaluate_transformer.py`, `train_minilm.py`, `train_roberta.py`, `evaluate_roberta.py`), Reddit (`run_preprocessing.py`, `predict.py`), topics (`run_topic_discovery.py`), insights (`build_insights.py`), categories (`export_for_labelling.py`, `train_topic_classifier.py`), `register_model.py` |
+ | `notebooks/` | Research notebooks |
+ | `raw_data/processed/` | Processed research data used by the dashboard (tracked) |
+-| `models/` | Model artifacts: `baseline/model.joblib` + metrics, `sentiment/ft_model/` (git-ignored: present in the local project folder, never committed) |
++| `models/` | Model artifacts: `baseline/model.joblib` + metrics, `sentiment/ft_model/`, each with `run_metadata.json`; `registry.jsonl` (git-ignored: present in the local project folder, never committed) |
+ | `requirements.txt` | Everything for local development (API + dashboard + pipeline) |
+ | `requirements_api.txt` | API container only (no Streamlit, no torch) |
+-| `requirements_ml.txt` | Optional: torch, transformers, BERTopic (training, notebooks, `scripts/predict.py`) |
++| `requirements_ml.txt` | Optional: torch, transformers, BERTopic, PyYAML (training, topic discovery, notebooks, `scripts/predict.py`) |
+ | `Dockerfile`, `render.yaml` | API container and Render Blueprint |
+ | `.streamlit/config.toml` | Theme, upload limit, error display |
+ | `.streamlit/secrets.toml.example` | Template for dashboard secrets |
+@@ -101,12 +118,19 @@ the missing model and prediction endpoints return 503.
+ | POST | `/predict_batch` | `{"texts": [...]}` → list of predictions |
+ | POST | `/analyze` | One review (`text`, optional `brand`, `product`, `source`, `date`) → sentiment, confidence, class probabilities, `model_version` |
+ | POST | `/analyze_batch` | `{"reviews": [...]}` → `{"results": [...]}`, one result per input row in order; blank texts return `Unknown` |
++| GET | `/models` | Training-run registry (`models/registry.jsonl`): version id, provenance, commit, metrics |
++| GET | `/insights/{name}` | Pipeline result tables: `brands`, `topics`, `topic_sentiment`, `topic_brand_sentiment` |
+ 
+-Status codes: 400 empty input, 413 over the limits (default 5,000 items per
+-request, 20,000 characters per text), 422 malformed body, 503 model
+-unavailable, 500 unexpected error (details only in the server log).
+-`topic` and `category` are returned as `null`: topic modelling runs offline
+-in the notebooks and is not served by the API.
++Status codes: 400 empty input, 404 unknown or not-yet-generated table, 413 over
++the limits (default 5,000 items per request, 20,000 characters per text), 422
++malformed body, 503 model unavailable, 500 unexpected error (details only in
++the server log). `/health` lists the sentiment model plus the optional topic
++model and category classifier, each with its `version_id`.
++
++`topic` is filled only when `API_ENABLE_TOPIC_MODEL=true` and a saved BERTopic
++model exists (`scripts/run_topic_discovery.py`); `category` only once a
++category classifier has been trained. Otherwise both are `null`, never
++guessed.
+ 
+ ## 7. Environment variables
+ 
+@@ -124,8 +148,13 @@ the platform's secret settings instead.
+ | `BASELINE_MODEL_PATH` | `models/baseline/model.joblib` | Local model path |
+ | `API_MAX_BATCH_SIZE` | 5000 | Max items per batch request |
+ | `API_MAX_TEXT_CHARS` | 20000 | Max characters per text |
++| `API_ENABLE_TOPIC_MODEL` | false | Add BERTopic topics to `/analyze` (needs `requirements_ml.txt` + saved model) |
++| `API_ENABLE_TOPIC_CLASSIFIER` | true | Add business categories once a classifier is trained |
++| `MODEL_TOPIC_MODEL_PATH`, `MODEL_TOPIC_CLASSIFIER_PATH`, `MODEL_ROBERTA_PATH`, `MODEL_SENTIMENT_PATH` | `models/...` | Model folders |
+ | `LOG_LEVEL` | INFO | Log level |
+ 
++For local runs, copy `.env.sample` to `.env`; every value is optional.
++
+ **Dashboard (Streamlit Community Cloud secrets)**
+ 
+ | Variable | Default | Purpose |
+@@ -140,8 +169,11 @@ the platform's secret settings instead.
+ | Artifact | Needed by | When | Produced by |
+ |---|---|---|---|
+ | `models/baseline/model.joblib` (≈3–6 MB) | **API** | Live inference | `scripts/train_sentiment.py` (= notebook 03) |
+-| `models/sentiment/ft_model/` (91 MB) | `scripts/predict.py` | Offline only | `notebooks/fine_tuning_model.ipynb`; evaluate with `scripts/evaluate_transformer.py` |
+-| `models/topic_model/` | Notebooks | Offline only | `notebooks/08_topic_modelling.ipynb` |
++| `models/sentiment/ft_model/` (91 MB) | `scripts/predict.py` | Offline only | `notebooks/fine_tuning_model.ipynb` (or `scripts/train_minilm.py`); evaluate with `scripts/evaluate_transformer.py` |
++| `models/sentiment_roberta/` | `scripts/predict.py --backend roberta` | Offline only | `scripts/train_roberta.py` (**not trained yet**) |
++| `models/topic_model/` | Optional API topics | Offline / optional | `scripts/run_topic_discovery.py` (**not saved yet**) |
++| `models/topic_classifier/` | Optional API categories | Optional | `scripts/train_topic_classifier.py` (**needs labelled data**) |
++| `run_metadata.json` in each model folder, `models/registry.jsonl` | Traceability | Always | Written by every training script; `scripts/register_model.py` for older models |
+ 
+ The dashboard loads no model; it calls the API. Only `model.joblib` must be
+ reachable in production.
+@@ -176,7 +208,8 @@ the pinned versions (`scikit-learn==1.7.2`, `numpy==2.2.6`):
+ explicitly. When you regenerate them, add them with `git add -f`.
+ 
+ **Reddit pipeline:** notebook 07 → `scripts/run_preprocessing.py` →
+-`scripts/predict.py` → notebook 08 → notebook 09 → `reddit_enriched.csv`.
++`scripts/predict.py` → `scripts/run_topic_discovery.py` (notebook 08) →
++`scripts/build_insights.py` (notebook 09) → insight tables.
+ 
+ ## 10. Deployment architecture
+ 
+diff --git a/api/fast.py b/api/fast.py
+index 56b62a1f..b3b5303f 100644
+--- a/api/fast.py
++++ b/api/fast.py
+@@ -15,6 +15,13 @@ GET  /predict         score one text            -> {label, label_id, confidence}
+ POST /predict_batch   score many texts          -> [{label, label_id, confidence}]
+ POST /analyze         score one review (dashboard contract)
+ POST /analyze_batch   score many reviews (dashboard contract)
++GET  /models          training-run registry (model versions, provenance, metrics)
++GET  /insights/{name} pipeline result tables: brands, topics, topic_sentiment,
++                      topic_brand_sentiment (CSV files in raw_data/processed/)
++
++/analyze also fills ``topic`` (BERTopic, when API_ENABLE_TOPIC_MODEL=true and a
++saved model exists) and ``category`` (business-category classifier, when one
++has been trained). Otherwise both stay null: never invented.
+ 
+ Run it (from the repo root):
+     uvicorn api.fast:app --reload
+@@ -25,8 +32,10 @@ from __future__ import annotations
+ import logging
+ import time
+ from contextlib import asynccontextmanager
+-from typing import Optional
++from pathlib import Path
++from typing import Any, Optional
+ 
++import pandas as pd
+ from fastapi import FastAPI, HTTPException, Request
+ from fastapi.responses import JSONResponse
+ from pydantic import BaseModel, Field
+@@ -34,6 +43,8 @@ from pydantic import BaseModel, Field
+ from bparadigm.config.settings import get_settings
+ from bparadigm import sentiment as sentiment_module
+ from bparadigm.model_store import ModelDownloadError, ensure_model_file
++from bparadigm.paths import PROCESSED
++from bparadigm.run_metadata import list_registered_runs, load_run_metadata
+ from bparadigm.sentiment import (
+     load_model,
+     predict,
+@@ -85,12 +96,58 @@ def provision_model() -> None:
+         logger.warning("Sentiment model unavailable: %s", exc)
+ 
+ 
++# Optional models used by /analyze (None when not available).
++_topic_assigner: Any = None
++_category_classifier: Any = None
++_optional_status: dict[str, dict] = {}
++
++
++def provision_optional_models() -> None:
++    """Load the topic model / category classifier if enabled and present.
++
++    Failures are recorded for /health and never stop the API: sentiment
++    keeps working and topic/category stay null.
++    """
++    global _topic_assigner, _category_classifier
++    _topic_assigner = _category_classifier = None
++
++    topic_dir = Path(settings.model_topic_model_path)
++    if not settings.api_enable_topic_model:
++        _optional_status["topic_model"] = {"loaded": False,
++                                           "error": "disabled (set API_ENABLE_TOPIC_MODEL=true)"}
++    else:
++        try:
++            from bparadigm.topic_model import TopicAssigner
++
++            _topic_assigner = TopicAssigner.from_dir(topic_dir)
++            _optional_status["topic_model"] = {"loaded": True, "error": None}
++        except Exception as exc:  # missing model, missing bertopic, no embedder
++            _optional_status["topic_model"] = {"loaded": False, "error": str(exc)}
++            logger.warning("Topic model unavailable: %s", exc)
++
++    classifier_dir = Path(settings.model_topic_classifier_path)
++    if not settings.api_enable_topic_classifier:
++        _optional_status["topic_classifier"] = {"loaded": False, "error": "disabled"}
++    else:
++        try:
++            from bparadigm.topic_classifier import CategoryClassifier
++
++            _category_classifier = CategoryClassifier.load(
++                classifier_dir / "sklearn" / "model.joblib", classifier_dir / "distilbert")
++            _optional_status["topic_classifier"] = {"loaded": True, "error": None,
++                                                    "kind": _category_classifier.kind}
++        except Exception as exc:
++            _optional_status["topic_classifier"] = {"loaded": False, "error": str(exc)}
++            logger.info("Category classifier unavailable: %s", exc)
++
++
+ @asynccontextmanager
+ async def lifespan(_app: FastAPI):
+     # Warm the model once, at boot — not on the first user request. A missing
+     # model is logged instead of crashing the server, so "/" and "/health"
+     # stay reachable and prediction endpoints answer 503 with a clear reason.
+     provision_model()
++    provision_optional_models()
+     yield
+ 
+ 
+@@ -131,22 +188,70 @@ def root():
+     return {"status": "ok", "service": "sentiment-baseline"}
+ 
+ 
++def _version_id(location: Path) -> Optional[str]:
++    meta = load_run_metadata(location)
++    return meta.get("version_id") if meta else None
++
++
+ @app.get("/health")
+ def health():
+     """Model status in the shape the dashboard expects."""
+     try:
+         load_model()
+-        model = {"name": MODEL_NAME, "loaded": True, "version": MODEL_VERSION, "error": None}
++        model = {"name": MODEL_NAME, "loaded": True, "version": MODEL_VERSION, "error": None,
++                 "version_id": _version_id(Path(sentiment_module.MODEL_PATH))}
+     except Exception as exc:  # report any load failure instead of raising
+         model = {"name": MODEL_NAME, "loaded": False, "version": None,
+-                 "error": _provision_error or str(exc)}
++                 "error": _provision_error or str(exc), "version_id": None}
++    optional = []
++    for name, location in (("topic_model", Path(settings.model_topic_model_path)),
++                           ("topic_classifier", Path(settings.model_topic_classifier_path))):
++        status = _optional_status.get(name, {"loaded": False, "error": "not provisioned"})
++        optional.append({"name": name, "loaded": status["loaded"], "version": None,
++                         "error": status.get("error"), "version_id": _version_id(location)})
+     return {
+         "status": "ok",
+-        "models": [model],
++        "models": [model, *optional],
+         "limits": {"max_batch_size": MAX_BATCH_SIZE, "max_text_chars": MAX_TEXT_CHARS},
+     }
+ 
+ 
++@app.get("/models")
++def models_endpoint(model_name: Optional[str] = None):
++    """Recorded training runs (models/registry.jsonl), oldest first."""
++    return {"runs": list_registered_runs(model_name=model_name)}
++
++
++# Pipeline result tables served as JSON (read-only; nothing is computed here).
++INSIGHT_TABLES = {
++    "brands": "brand_results.csv",
++    "topics": "topic_results.csv",
++    "topic_sentiment": "topic_sentiment.csv",
++    "topic_brand_sentiment": "topic_brand_sentiment.csv",
++}
++INSIGHT_PRODUCERS = {
++    "brands": "python scripts/build_insights.py",
++    "topics": "notebooks/08_topic_modelling.ipynb or python scripts/run_topic_discovery.py",
++    "topic_sentiment": "python scripts/build_insights.py",
++    "topic_brand_sentiment": "python scripts/build_insights.py",
++}
++
++
++@app.get("/insights/{name}")
++def insights_endpoint(name: str):
++    """Rows of a pipeline output table, e.g. /insights/brands."""
++    if name not in INSIGHT_TABLES:
++        raise HTTPException(status_code=404,
++                            detail=f"Unknown table '{name}'. Choose from {sorted(INSIGHT_TABLES)}.")
++    path = PROCESSED / INSIGHT_TABLES[name]
++    if not path.exists():
++        raise HTTPException(status_code=404,
++                            detail=f"{path.name} has not been generated. Run: {INSIGHT_PRODUCERS[name]}")
++    table = pd.read_csv(path)
++    records = table.astype(object).where(table.notna(), None).to_dict(orient="records")
++    return {"name": name, "source": f"raw_data/processed/{path.name}", "rows": records}
++
++
+ @app.get("/predict")
+ def predict_endpoint(text: str):
+     """Score a single text. Example: /predict?text=great service"""
+@@ -198,9 +303,9 @@ class ReviewOut(BaseModel):
+     sentiment: str
+     sentiment_confidence: float
+     sentiment_scores: dict[str, float] = Field(default_factory=dict)
+-    # Topic/category inference is not served by this API yet (BERTopic runs
+-    # offline in notebooks). Returned as null so the dashboard shows
+-    # "Unavailable" instead of fabricated values.
++    # Filled only by real models: BERTopic (API_ENABLE_TOPIC_MODEL=true and a
++    # saved model) and the category classifier (once trained on labelled
++    # data). Otherwise null, so the dashboard shows "Unavailable".
+     topic: Optional[str] = None
+     category: Optional[str] = None
+     # Which model produced this prediction (traceability for live results).
+@@ -229,6 +334,10 @@ def _analyze(reviews: list[ReviewIn]) -> list[ReviewOut]:
+     except FileNotFoundError as exc:
+         raise _model_unavailable(exc) from exc
+     by_index = dict(zip(scored_idx, predictions, strict=True))
++    scored_texts = [texts[i] for i in scored_idx]
++    topics = _optional_predictions(_topic_assigner, "assign", scored_texts, scored_idx, "topic")
++    categories = _optional_predictions(_category_classifier, "predict", scored_texts,
++                                       scored_idx, "category")
+ 
+     out = []
+     for i, review in enumerate(reviews):
+@@ -242,10 +351,25 @@ def _analyze(reviews: list[ReviewIn]) -> list[ReviewOut]:
+             sentiment=pred["label"] if pred else "Unknown",
+             sentiment_confidence=pred["confidence"] if pred else 0.0,
+             sentiment_scores=pred["scores"] if pred else {},
++            topic=topics.get(i),
++            category=categories.get(i),
+         ))
+     return out
+ 
+ 
++def _optional_predictions(model, method: str, texts: list[str], indices: list[int],
++                          key: str) -> dict[int, Optional[str]]:
++    """Run an optional model; any failure leaves the field null (logged)."""
++    if model is None or not texts:
++        return {}
++    try:
++        results = getattr(model, method)(texts)
++    except Exception:
++        logger.exception("Optional %s model failed; returning null %s", key, key)
++        return {}
++    return {i: r.get(key) for i, r in zip(indices, results, strict=True)}
++
++
+ @app.post("/analyze", response_model=ReviewOut)
+ def analyze_endpoint(review: ReviewIn):
+     """Score one review. POST body: {"text": "...", "brand": "...", ...}"""
+diff --git a/bparadigm/config/settings.py b/bparadigm/config/settings.py
+index b3801c21..82fb5fe3 100644
+--- a/bparadigm/config/settings.py
++++ b/bparadigm/config/settings.py
+@@ -24,12 +24,19 @@ class Settings(BaseSettings):
+     model_sentiment_path: str = Field(default=str(MODELS_DIR / "sentiment"))
+     model_topic_model_path: str = Field(default=str(MODELS_DIR / "topic_model"))  # notebook 08 saves here
+     model_topic_classifier_path: str = Field(default=str(MODELS_DIR / "topic_classifier"))
++    model_roberta_path: str = Field(default=str(MODELS_DIR / "sentiment_roberta"))
+ 
+     api_host: str = Field(default="0.0.0.0")
+     api_port: int = Field(default=8000)
+     # Request safeguards for the public API.
+     api_max_batch_size: int = Field(default=5000)
+     api_max_text_chars: int = Field(default=20000)
++    # Optional extra models in /analyze. Both default to off/auto so the API
++    # stays light: BERTopic needs requirements_ml.txt and the embedding model
++    # (all-MiniLM-L6-v2) locally; the category classifier is only used when a
++    # trained one exists in models/topic_classifier/.
++    api_enable_topic_model: bool = Field(default=False)
++    api_enable_topic_classifier: bool = Field(default=True)
+ 
+     # Baseline model in external storage (see bparadigm/model_store.py).
+     baseline_model_url: str | None = Field(default=None)
+diff --git a/bparadigm/topic_model.py b/bparadigm/topic_model.py
+index e69de29b..11234ff2 100644
+--- a/bparadigm/topic_model.py
++++ b/bparadigm/topic_model.py
+@@ -0,0 +1,383 @@
++"""Topic discovery with BERTopic — notebook 08 as reusable functions.
++
++Pipeline (each step reproduces a notebook-08 cell):
++
++    Reddit posts with sentiment (scripts/predict.py -> raw_data/reddit/reddit_sentiment.csv)
++      -> add_brand_flags()      Apple / Samsung keyword flags + text length    [cell 4]
++      -> build_corpus()         brand posts, >= 30 chars, exact + normalised
++                                duplicate removal                              [cells 5-7]
++      -> fit_topic_model()      SentenceTransformer embeddings -> UMAP -> HDBSCAN
++                                -> c-TF-IDF topic words                        [cells 8-10]
++      -> topic_info_frame()     one row per topic: size, auto name, top words  [cell 11]
++      -> apply_topic_names()    optional curated names; None = drop topic       [cells 14-15]
++      -> topic_results_frame()  dashboard contract: topic, count, example      [cell 15]
++      -> save_topic_model()     safetensors + topic names                      [cell 16]
++
++Inference on new text uses :class:`TopicAssigner` (loads the saved model).
++
++Heavy libraries (bertopic, umap, sentence-transformers) are imported lazily,
++so importing this module is cheap and the API / dashboard never need them
++unless a topic model is actually used.
++
++Topic ids are only meaningful for the fit that produced them: re-fitting
++renumbers topics. Curated names (e.g. configs/topic_names_notebook08.json)
++therefore belong to one specific saved model and are stored inside that
++model's directory (topic_names.json).
++"""
++
++from __future__ import annotations
++
++import json
++from dataclasses import asdict, dataclass, field
++from pathlib import Path
++from typing import Any, Iterable, Mapping
++
++import pandas as pd
++
++from bparadigm.utils import get_logger
++
++logger = get_logger(__name__)
++
++# --- notebook 08, cell 4 ---------------------------------------------------
++APPLE_PATTERN = r"\b(apple|iphone|ipad|ios|macbook|airpods)\b"
++SAMSUNG_PATTERN = r"\b(samsung|galaxy|note ?\d)\b"
++# --- notebook 08, cell 7 (chosen from the length table in cell 5) -----------
++MIN_CHARS = 30
++
++OUTLIER_TOPIC = -1
++TOPIC_NAMES_FILENAME = "topic_names.json"
++EXAMPLE_CHARS = 200
++DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
++
++
++class TopicModelUnavailable(RuntimeError):
++    """Raised when no saved topic model exists or BERTopic is not installed."""
++
++
++# ---------------------------------------------------------------------------
++# Corpus construction
++# ---------------------------------------------------------------------------
++
++def add_brand_flags(df: pd.DataFrame, text_column: str = "text") -> pd.DataFrame:
++    """Add ``len``, ``mentions_apple`` and ``mentions_samsung`` columns."""
++    if text_column not in df.columns:
++        raise ValueError(f"Input must contain a '{text_column}' column; got {list(df.columns)}")
++    out = df.copy()
++    text = out[text_column].fillna("").astype(str)
++    lowered = text.str.lower()
++    out["len"] = text.str.len()
++    out["mentions_apple"] = lowered.str.contains(APPLE_PATTERN, regex=True)
++    out["mentions_samsung"] = lowered.str.contains(SAMSUNG_PATTERN, regex=True)
++    return out
++
++
++def _normalised_key(text: pd.Series) -> pd.Series:
++    return (text.str.lower()
++                .str.replace(r"[^a-z0-9 ]", " ", regex=True)
++                .str.replace(r"\s+", " ", regex=True)
++                .str.strip())
++
++
++def build_corpus(df: pd.DataFrame, min_chars: int = MIN_CHARS,
++                 text_column: str = "text") -> pd.DataFrame:
++    """Brand-mentioning, de-duplicated posts of at least ``min_chars`` characters.
++
++    Steps (notebook 08): keep posts mentioning Apple or Samsung; drop exact
++    duplicate texts; drop posts shorter than ``min_chars``; drop near
++    duplicates that differ only in case / punctuation / whitespace.
++    """
++    if min_chars < 0:
++        raise ValueError("min_chars must be >= 0")
++    flagged = df if {"mentions_apple", "mentions_samsung", "len"} <= set(df.columns) \
++        else add_brand_flags(df, text_column)
++    brand = flagged[flagged["mentions_apple"].astype(bool) | flagged["mentions_samsung"].astype(bool)]
++    corpus = (brand.drop_duplicates(subset=text_column)
++                   .loc[lambda d: d["len"] >= min_chars]
++                   .reset_index(drop=True))
++    key = _normalised_key(corpus[text_column].fillna("").astype(str))
++    corpus = corpus.loc[~key.duplicated()].reset_index(drop=True)
++    logger.info("Corpus: %d input posts -> %d brand posts -> %d documents",
++                len(df), len(brand), len(corpus))
++    return corpus
++
++
++# ---------------------------------------------------------------------------
++# Model configuration and fitting
++# ---------------------------------------------------------------------------
++
++@dataclass
++class TopicModelConfig:
++    """Hyper-parameters of notebook 08 (cells 8-9)."""
++
++    embedding_model: str = DEFAULT_EMBEDDING_MODEL
++    umap_n_neighbors: int = 15
++    umap_n_components: int = 5
++    umap_min_dist: float = 0.0
++    umap_metric: str = "cosine"
++    random_state: int = 42
++    vectorizer_stop_words: str | None = "english"
++    vectorizer_min_df: int = 3
++    vectorizer_ngram_range: tuple[int, int] = (1, 2)
++    min_topic_size: int = 15
++    extra: dict[str, Any] = field(default_factory=dict)
++
++    @classmethod
++    def from_dict(cls, data: Mapping[str, Any]) -> "TopicModelConfig":
++        known = {f for f in cls.__dataclass_fields__}
++        unknown = set(data) - known
++        if unknown:
++            raise ValueError(f"Unknown topic-model settings: {sorted(unknown)}")
++        values = dict(data)
++        if "vectorizer_ngram_range" in values:
++            values["vectorizer_ngram_range"] = tuple(values["vectorizer_ngram_range"])
++        return cls(**values)
++
++    def to_dict(self) -> dict[str, Any]:
++        d = asdict(self)
++        d["vectorizer_ngram_range"] = list(self.vectorizer_ngram_range)
++        return d
++
++
++def _require_bertopic():
++    try:
++        from bertopic import BERTopic
++    except ImportError as exc:
++        raise TopicModelUnavailable(
++            "BERTopic is not installed. Install the ML extras: pip install -r requirements_ml.txt"
++        ) from exc
++    return BERTopic
++
++
++def build_topic_model(config: TopicModelConfig, embedding_model: Any = None):
++    """Construct (unfitted) BERTopic exactly as notebook 08 does.
++
++    ``embedding_model`` may be any object BERTopic accepts (a
++    SentenceTransformer, a model name, or a scikit-learn pipeline). When
++    None, ``config.embedding_model`` (a Sentence-Transformers model name) is
++    used; the first use downloads it (~90 MB for all-MiniLM-L6-v2).
++    """
++    BERTopic = _require_bertopic()
++    from sklearn.feature_extraction.text import CountVectorizer
++    from umap import UMAP
++
++    umap_kwargs = dict(n_neighbors=config.umap_n_neighbors,
++                       n_components=config.umap_n_components,
++                       min_dist=config.umap_min_dist,
++                       metric=config.umap_metric,
++                       random_state=config.random_state)
++    # umap-learn >= 0.6 changes its default layout algorithm; notebook 08 ran
++    # on 0.5.x, so keep the 0.5 behaviour where the option exists.
++    import inspect
++
++    if "compatibility_layout" in inspect.signature(UMAP.__init__).parameters:
++        umap_kwargs["compatibility_layout"] = True
++    umap_model = UMAP(**umap_kwargs)
++    vectorizer = CountVectorizer(stop_words=config.vectorizer_stop_words,
++                                 min_df=config.vectorizer_min_df,
++                                 ngram_range=tuple(config.vectorizer_ngram_range))
++    return BERTopic(embedding_model=embedding_model or config.embedding_model,
++                    umap_model=umap_model,
++                    vectorizer_model=vectorizer,
++                    min_topic_size=config.min_topic_size,
++                    **config.extra)
++
++
++def fit_topic_model(docs: list[str], config: TopicModelConfig | None = None, *,
++                    topic_model: Any = None, embedding_model: Any = None,
++                    embeddings: Any = None):
++    """Fit BERTopic on ``docs``; returns ``(model, topics)``.
++
++    Pass ``topic_model`` to fit a pre-built instance, or ``embeddings`` to
++    reuse pre-computed document embeddings.
++    """
++    docs = [str(d) for d in docs]
++    if not docs:
++        raise ValueError("No documents to model.")
++    config = config or TopicModelConfig()
++    model = topic_model or build_topic_model(config, embedding_model)
++    topics, _ = model.fit_transform(docs, embeddings=embeddings)
++    n_topics = len({t for t in topics if t != OUTLIER_TOPIC})
++    n_outliers = sum(1 for t in topics if t == OUTLIER_TOPIC)
++    logger.info("Fitted %d topics; %d of %d documents are outliers (-1)",
++                n_topics, n_outliers, len(docs))
++    return model, list(topics)
++
++
++# ---------------------------------------------------------------------------
++# Topic description and naming
++# ---------------------------------------------------------------------------
++
++def _representative(model, topic_id: int) -> str:
++    try:
++        docs = model.get_representative_docs(topic_id) or []
++    except (KeyError, TypeError):
++        docs = []
++    return str(docs[0])[:EXAMPLE_CHARS] if docs else ""
++
++
++def topic_info_frame(model, top_n_words: int = 8) -> pd.DataFrame:
++    """One row per topic: topic_id, count, auto_name, top_words, example."""
++    info = model.get_topic_info()
++    rows = []
++    for record in info.itertuples(index=False):
++        topic_id = int(record.Topic)
++        words = model.get_topic(topic_id) or []
++        rows.append({
++            "topic_id": topic_id,
++            "count": int(record.Count),
++            "auto_name": str(record.Name),
++            "top_words": ", ".join(w for w, _ in words[:top_n_words]),
++            "example": _representative(model, topic_id),
++        })
++    return pd.DataFrame(rows, columns=["topic_id", "count", "auto_name", "top_words", "example"])
++
++
++def load_topic_names(path: str | Path) -> dict[int, str | None]:
++    """Read a {topic_id: name-or-null} JSON file. ``null`` marks a dropped topic.
++
++    Keys starting with "_" (e.g. "_note") are documentation and ignored.
++    """
++    path = Path(path)
++    if not path.exists():
++        raise FileNotFoundError(f"Topic-name file not found: {path}")
++    raw = json.loads(path.read_text(encoding="utf-8"))
++    if not isinstance(raw, dict):
++        raise ValueError(f"{path} must be a JSON object of topic_id -> name")
++    names: dict[int, str | None] = {}
++    for key, value in raw.items():
++        if str(key).startswith("_"):
++            continue
++        try:
++            topic_id = int(key)
++        except ValueError as exc:
++            raise ValueError(f"{path}: topic id {key!r} is not an integer") from exc
++        if value is not None and not isinstance(value, str):
++            raise ValueError(f"{path}: name for topic {key} must be a string or null")
++        names[topic_id] = value.strip() if isinstance(value, str) and value.strip() else None
++    return names
++
++
++def default_topic_names(info: pd.DataFrame) -> dict[int, str]:
++    """Automatic names from BERTopic's top words (outlier topic excluded)."""
++    return {int(r.topic_id): str(r.auto_name) for r in info.itertuples(index=False)
++            if int(r.topic_id) != OUTLIER_TOPIC}
++
++
++def validate_topic_names(names: Mapping[int, str | None], info: pd.DataFrame) -> None:
++    """Fail when a name file does not match the fitted model's topic ids."""
++    fitted = {int(t) for t in info["topic_id"] if int(t) != OUTLIER_TOPIC}
++    unknown = set(names) - fitted
++    if unknown:
++        raise ValueError(
++            f"Topic names refer to ids {sorted(unknown)} that this model does not have "
++            f"(fitted ids: 0..{max(fitted) if fitted else -1}). Topic ids change on every "
++            "fit, so names must be written for this specific model."
++        )
++
++
++def apply_topic_names(corpus: pd.DataFrame, topics: Iterable[int],
++                      names: Mapping[int, str | None]) -> pd.DataFrame:
++    """Add ``topic`` (id) and ``topic_name`` columns (NaN for outliers/dropped)."""
++    topics = list(topics)
++    if len(topics) != len(corpus):
++        raise ValueError(f"{len(topics)} topic ids for {len(corpus)} documents")
++    out = corpus.copy()
++    out["topic"] = topics
++    out["topic_name"] = out["topic"].map(lambda t: names.get(int(t)))
++    return out
++
++
++def topic_results_frame(info: pd.DataFrame, names: Mapping[int, str | None]) -> pd.DataFrame:
++    """Dashboard contract (raw_data/processed/topic_results.csv): topic, count, example.
++
++    Only named topics are kept; outliers and topics named ``None`` are dropped.
++    """
++    kept = info[info["topic_id"] != OUTLIER_TOPIC].copy()
++    kept["topic"] = kept["topic_id"].map(lambda t: names.get(int(t)))
++    kept = kept[kept["topic"].notna()]
++    return kept[["topic", "count", "example"]].reset_index(drop=True)
++
++
++# ---------------------------------------------------------------------------
++# Persistence and inference
++# ---------------------------------------------------------------------------
++
++def save_topic_model(model, model_dir: str | Path, names: Mapping[int, str | None] | None = None,
++                     embedding_model_name: str | None = DEFAULT_EMBEDDING_MODEL) -> Path:
++    """Save as safetensors (notebook 08, cell 16) plus topic_names.json.
++
++    Storing the embedding model *name* (not its weights) keeps the folder
++    small; loading needs that Sentence-Transformers model available locally
++    or downloadable.
++    """
++    model_dir = Path(model_dir)
++    model_dir.mkdir(parents=True, exist_ok=True)
++    model.save(str(model_dir), serialization="safetensors", save_ctfidf=True,
++               save_embedding_model=embedding_model_name or False)
++    if names is not None:
++        payload = {str(k): v for k, v in sorted(names.items())}
++        (model_dir / TOPIC_NAMES_FILENAME).write_text(json.dumps(payload, indent=2),
++                                                      encoding="utf-8")
++    logger.info("Saved topic model to %s", model_dir)
++    return model_dir
++
++
++def load_topic_model(model_dir: str | Path, embedding_model: Any = None):
++    """Load a saved BERTopic model. Raises TopicModelUnavailable if absent."""
++    model_dir = Path(model_dir)
++    if not (model_dir / "topics.json").exists():
++        raise TopicModelUnavailable(
++            f"No saved topic model at {model_dir}. Train one with: "
++            "python scripts/run_topic_discovery.py"
++        )
++    BERTopic = _require_bertopic()
++    if embedding_model is not None:
++        return BERTopic.load(str(model_dir), embedding_model=embedding_model)
++    return BERTopic.load(str(model_dir))
++
++
++def load_saved_topic_names(model_dir: str | Path) -> dict[int, str | None]:
++    path = Path(model_dir) / TOPIC_NAMES_FILENAME
++    return load_topic_names(path) if path.exists() else {}
++
++
++class TopicAssigner:
++    """Assign saved-model topics to new texts (used by the API).
++
++    Returns one dict per text: ``topic_id``, ``topic`` (name or None for
++    outliers / dropped topics) and ``probability`` (None if unavailable).
++    """
++
++    def __init__(self, model, names: Mapping[int, str | None] | None = None):
++        self.model = model
++        self.names = dict(names or {})
++
++    @classmethod
++    def from_dir(cls, model_dir: str | Path, embedding_model: Any = None) -> "TopicAssigner":
++        model = load_topic_model(model_dir, embedding_model=embedding_model)
++        names = load_saved_topic_names(model_dir)
++        if not names:
++            names = default_topic_names(topic_info_frame(model))
++        return cls(model, names)
++
++    def assign(self, texts: list[str]) -> list[dict[str, Any]]:
++        texts = [str(t) if t is not None else "" for t in texts]
++        if not texts:
++            return []
++        topics, probs = self.model.transform(texts)
++        results = []
++        for i, topic_id in enumerate(topics):
++            topic_id = int(topic_id)
++            prob = None
++            if probs is not None:
++                p = probs[i]
++                try:
++                    prob = round(float(max(p)) if hasattr(p, "__len__") else float(p), 4)
++                except (TypeError, ValueError):
++                    prob = None
++            results.append({
++                "topic_id": topic_id,
++                "topic": None if topic_id == OUTLIER_TOPIC else self.names.get(topic_id),
++                "probability": prob,
++            })
++        return results
+diff --git a/bparadigm/utils.py b/bparadigm/utils.py
+index e69de29b..1c504592 100644
+--- a/bparadigm/utils.py
++++ b/bparadigm/utils.py
+@@ -0,0 +1,88 @@
++"""Small shared helpers: logging, seeding, JSON/YAML I/O, directories.
++
++Ported from the original ``brandparadigm`` package (``utils/`` and
++``logging/``) so every training script and module uses the same
++implementation instead of re-writing it.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++import random
++import sys
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++
++_LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
++_configured = False
++
++
++def get_logger(name: str) -> logging.Logger:
++    """Return a logger using the project format and the LOG_LEVEL setting.
++
++    The root handler is configured once; later calls only return loggers.
++    If another component (e.g. uvicorn) already configured logging, its
++    handlers are left untouched.
++    """
++    global _configured
++    if not _configured:
++        level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
++        if not logging.getLogger().handlers:
++            logging.basicConfig(level=getattr(logging, level_name, logging.INFO),
++                                format=_LOG_FORMAT, stream=sys.stdout)
++        _configured = True
++    return logging.getLogger(name)
++
++
++def set_seed(seed: int = 42) -> None:
++    """Seed Python, NumPy and (if installed) torch for reproducible runs."""
++    random.seed(seed)
++    np.random.seed(seed)
++    os.environ["PYTHONHASHSEED"] = str(seed)
++    try:
++        import torch
++    except ImportError:
++        return
++    torch.manual_seed(seed)
++    if torch.cuda.is_available():
++        torch.cuda.manual_seed_all(seed)
++
++
++def ensure_dir(path: str | Path) -> Path:
++    """Create ``path`` (and parents) if needed and return it as a Path."""
++    path = Path(path)
++    path.mkdir(parents=True, exist_ok=True)
++    return path
++
++
++def write_json(data: Any, path: str | Path, indent: int = 2) -> Path:
++    """Write ``data`` as UTF-8 JSON, creating parent folders. Returns the path."""
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(data, indent=indent, default=str), encoding="utf-8")
++    return path
++
++
++def read_json(path: str | Path) -> Any:
++    return json.loads(Path(path).read_text(encoding="utf-8"))
++
++
++def read_yaml(path: str | Path) -> dict[str, Any]:
++    """Load a YAML config file. Requires PyYAML (in requirements_ml.txt)."""
++    path = Path(path)
++    if not path.exists():
++        raise FileNotFoundError(f"Config file not found: {path}")
++    try:
++        import yaml
++    except ImportError as exc:  # pragma: no cover - depends on environment
++        raise ImportError(
++            "PyYAML is required to read config files: pip install -r requirements_ml.txt"
++        ) from exc
++    data = yaml.safe_load(path.read_text(encoding="utf-8"))
++    if not isinstance(data, dict):
++        raise ValueError(f"{path} must contain a YAML mapping at the top level.")
++    return data
+diff --git a/dashboard/components/data.py b/dashboard/components/data.py
+index 44635858..58c58765 100644
+--- a/dashboard/components/data.py
++++ b/dashboard/components/data.py
+@@ -125,12 +125,15 @@ def _normalise(frame: pd.DataFrame) -> pd.DataFrame:
+ 
+ 
+ def load_dashboard_data() -> DashboardData:
++    # Only full pipeline outputs are accepted. Sample extracts (e.g. the
++    # 50-post sentiment_baseline_results.csv / recent_voice.csv) are never
++    # used as the analysis dataset; with no output, clearly labelled demo
++    # rows are shown instead (mode == "demo").
+     candidates = [
+         PROJECT_ROOT / "raw_data" / "processed" / "reddit_enriched.csv",
+         PROJECT_ROOT / "reddit_enriched.csv",
+         PROJECT_ROOT / "bparadigm" / "raw_data" / "processed" / "reddit_enriched.csv",
+         PROJECT_ROOT / "bparadigm" / "reddit_enriched.csv",
+-        PROJECT_ROOT / "sentiment_baseline_results.csv",
+         PROJECT_ROOT / "raw_data" / "processed" / "reviews_analyzed.csv",
+         PROJECT_ROOT / "data" / "processed" / "reviews_analyzed.csv",
+     ]
+diff --git a/dashboard/components/model_results.py b/dashboard/components/model_results.py
+index 74f4ac1d..d2f94f64 100644
+--- a/dashboard/components/model_results.py
++++ b/dashboard/components/model_results.py
+@@ -1,26 +1,57 @@
++"""'Latest model results' panel: brand and topic tables written by the pipeline.
++
++Reads ONLY pipeline outputs in raw_data/processed/:
++    brand_results.csv     scripts/build_insights.py (notebook 09)
++    topic_results.csv     notebook 08 research record (or scripts/run_topic_discovery.py
++                          output when promoted by the user)
++    topic_sentiment.csv   scripts/build_insights.py (optional)
++
++It never falls back to dashboard/data/ or other sample files: if a pipeline
++output is missing, the panel says so and shows the command that creates it.
++"""
++
++from __future__ import annotations
++
+ from pathlib import Path
+ 
+ import pandas as pd
+ import plotly.express as px
+ import streamlit as st
+ 
+-
+ PROJECT_ROOT = Path(__file__).resolve().parents[2]
+-RESULTS_ROOT = PROJECT_ROOT / "dashboard" / "data"
+-# Notebooks 08 and 09 write these files to raw_data/processed/.
+ PIPELINE_RESULTS_ROOT = PROJECT_ROOT / "raw_data" / "processed"
+ 
+-
+-def _first_existing(name: str) -> Path:
+-    for root in (RESULTS_ROOT, PIPELINE_RESULTS_ROOT):
+-        if (root / name).exists():
+-            return root / name
+-    return RESULTS_ROOT / name
++BRAND_RESULTS_PATH = PIPELINE_RESULTS_ROOT / "brand_results.csv"
++TOPIC_RESULTS_PATH = PIPELINE_RESULTS_ROOT / "topic_results.csv"
++TOPIC_SENTIMENT_PATH = PIPELINE_RESULTS_ROOT / "topic_sentiment.csv"
++
++PRODUCERS = {
++    "brand_results.csv": "python scripts/build_insights.py",
++    "topic_results.csv": "notebooks/08_topic_modelling.ipynb (research record) or "
++                         "python scripts/run_topic_discovery.py",
++    "topic_sentiment.csv": "python scripts/build_insights.py",
++}
++BRAND_COLUMNS = {"brand", "n", "pct_positive"}
++TOPIC_COLUMNS = {"topic", "count", "example"}
++
++
++def load_result_table(path: Path, required: set[str]) -> tuple[pd.DataFrame | None, str | None]:
++    """Return (table, None) or (None, reason). Never substitutes other data."""
++    path = Path(path)
++    if not path.exists():
++        return None, f"Missing {path.name}. Create it with: {PRODUCERS.get(path.name, 'the pipeline')}"
++    try:
++        table = pd.read_csv(path)
++    except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError) as exc:
++        return None, f"Could not read {path.name}: {exc}"
++    missing = required - set(table.columns)
++    if missing:
++        return None, f"{path.name} is missing columns {sorted(missing)}"
++    if table.empty:
++        return None, f"{path.name} is empty."
++    return table, None
+ 
+ 
+-BRAND_RESULTS_PATH = _first_existing("brand_results.csv")
+-TOPIC_RESULTS_PATH = _first_existing("topic_results.csv")
+-
+ SKY = "#68B6D9"
+ NAVY = "#17324D"
+ GRID = "#DCE8EF"
+@@ -68,22 +99,16 @@ def render_model_results() -> None:
+     st.divider()
+     st.header("Latest model results")
+     st.caption(
+-        "Generated by the latest sentiment and topic-model pipeline."
++        "Pipeline outputs in raw_data/processed/: brand sentiment from "
++        "scripts/build_insights.py, topics from BERTopic (notebook 08)."
+     )
+ 
+-    if not BRAND_RESULTS_PATH.exists():
+-        st.warning(f"Missing brand results: {BRAND_RESULTS_PATH}")
+-        return
+-
+-    if not TOPIC_RESULTS_PATH.exists():
+-        st.warning(f"Missing topic results: {TOPIC_RESULTS_PATH}")
+-        return
+-
+-    brand_results = pd.read_csv(BRAND_RESULTS_PATH)
+-    topic_results = pd.read_csv(TOPIC_RESULTS_PATH)
+-
+-    if brand_results.empty or topic_results.empty:
+-        st.warning("The latest model-result files are empty.")
++    brand_results, brand_error = load_result_table(BRAND_RESULTS_PATH, BRAND_COLUMNS)
++    topic_results, topic_error = load_result_table(TOPIC_RESULTS_PATH, TOPIC_COLUMNS)
++    for error in (brand_error, topic_error):
++        if error:
++            st.warning(error)
++    if brand_results is None or topic_results is None:
+         return
+ 
+     brand_sector, topic_sector = st.columns(
+@@ -106,7 +131,8 @@ def render_model_results() -> None:
+                 column.metric(
+                     label=str(row.brand),
+                     value=f"{float(row.pct_positive):.1f}%",
+-                    delta=f"{int(row.n):,} reviews",
++                    delta=f"{int(row.n):,} posts",
++                    delta_color="off",
+                 )
+ 
+             brand_chart = brand_results.sort_values(
+@@ -213,6 +239,22 @@ def render_model_results() -> None:
+             },
+         )
+ 
++    topic_sentiment, _ = load_result_table(TOPIC_SENTIMENT_PATH, {"topic_name", "n", "pct_positive"})
++    if topic_sentiment is not None:
++        with st.container(border=True):
++            st.subheader("Sentiment by topic")
++            st.caption("Share of positive posts per named topic (topics with at least 25 posts)")
++            st.dataframe(
++                topic_sentiment,
++                use_container_width=True,
++                hide_index=True,
++                column_config={
++                    "topic_name": st.column_config.TextColumn("Topic", width="large"),
++                    "n": st.column_config.NumberColumn("Posts", format="%d"),
++                    "pct_positive": st.column_config.NumberColumn("Positive", format="%.1f%%"),
++                },
++            )
++
+     latest_timestamp = max(
+         BRAND_RESULTS_PATH.stat().st_mtime,
+         TOPIC_RESULTS_PATH.stat().st_mtime,
+diff --git a/dashboard/pages/5_Reports.py b/dashboard/pages/5_Reports.py
+index 3b1df439..43bc7bd8 100644
+--- a/dashboard/pages/5_Reports.py
++++ b/dashboard/pages/5_Reports.py
+@@ -112,3 +112,10 @@ with st.container(border=True):
+             ),
+         },
+     )
++
++# Pipeline outputs (brand / topic tables) and the model-version registry.
++from dashboard.components.model_results import render_model_results  # noqa: E402
++from dashboard.components.model_versions import render_model_versions  # noqa: E402
++
++render_model_results()
++render_model_versions()
+diff --git a/requirements_dev.txt b/requirements_dev.txt
+index c55a94a6..4fae6a72 100644
+--- a/requirements_dev.txt
++++ b/requirements_dev.txt
+@@ -4,3 +4,4 @@
+ pytest
+ ruff
+ ipykernel
++pytest-cov
+diff --git a/requirements_ml.txt b/requirements_ml.txt
+index 9d9d1f2c..58cc1f6a 100644
+--- a/requirements_ml.txt
++++ b/requirements_ml.txt
+@@ -12,3 +12,4 @@ umap-learn
+ sentence-transformers
+ matplotlib
+ seaborn
++pyyaml                    # configs/*.yaml (RoBERTa, BERTopic, topic classifier)
+diff --git a/scripts/predict.py b/scripts/predict.py
+index e6d27bd5..c8c06273 100644
+--- a/scripts/predict.py
++++ b/scripts/predict.py
+@@ -9,6 +9,12 @@ raw_data/reddit/reddit_sentiment.csv         (read by notebook 08 as REDDIT_RAW)
+ Usage
+ -----
+ python scripts/predict.py [--input PATH] [--output PATH] [--batch-size N]
++                          [--backend minilm|roberta|baseline]
++
++--backend chooses the sentiment model: minilm (default, the verified
++fine-tuned model used for the research data), roberta (models/sentiment_roberta,
++after scripts/train_roberta.py) or baseline (TF-IDF + logistic regression).
++Labels are always written lower-case (positive / negative).
+ """
+ 
+ import argparse
+@@ -32,12 +38,48 @@ OUTPUT_FILE = REDDIT_RAW
+ BATCH_SIZE = 64
+ 
+ 
+-def add_predictions(df: pd.DataFrame, batch_size: int = BATCH_SIZE) -> pd.DataFrame:
++BACKENDS = ("minilm", "roberta", "baseline")
++
++
++def _predictor(backend: str):
++    """Return predict(texts, batch_size) -> [{'label': 'positive'|'negative', 'confidence'}]."""
++    if backend == "minilm":
++        from bparadigm.sentiment_transformer import predict_sentiments
++
++        return predict_sentiments
++    if backend == "roberta":
++        from bparadigm.config.settings import get_settings
++        from bparadigm.roberta.predict import SentimentPredictor
++
++        try:
++            model = SentimentPredictor.from_pretrained_dir(get_settings().model_roberta_path)
++        except FileNotFoundError as exc:
++            raise SystemExit(str(exc)) from exc
++
++        def predict_roberta(texts, batch_size):
++            model.batch_size = batch_size
++            return [{"label": r["label"].lower(), "confidence": r["confidence"]}
++                    for r in model.predict_batch(texts)]
++
++        return predict_roberta
++    if backend == "baseline":
++        from bparadigm.sentiment import predict_batch
++
++        def predict_baseline(texts, batch_size):
++            return [{"label": r["label"].lower(), "confidence": r["confidence"]}
++                    for r in predict_batch(texts)]
++
++        return predict_baseline
++    raise ValueError(f"Unknown backend {backend!r}; choose from {BACKENDS}")
++
++
++def add_predictions(df: pd.DataFrame, batch_size: int = BATCH_SIZE,
++                    backend: str = "minilm") -> pd.DataFrame:
+     """Return a copy of df with `sentiment` and `confidence` columns added.
+ 
+     Predictions are aligned positionally with the input rows.
+     """
+-    from bparadigm.sentiment_transformer import predict_sentiments
++    predict_sentiments = _predictor(backend)
+ 
+     if "text" not in df.columns:
+         raise ValueError("Input must contain a 'text' column.")
+@@ -65,6 +107,7 @@ def main(argv=None) -> None:
+     parser.add_argument("--input", type=Path, default=INPUT_FILE)
+     parser.add_argument("--output", type=Path, default=OUTPUT_FILE)
+     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
++    parser.add_argument("--backend", choices=BACKENDS, default="minilm")
+     args = parser.parse_args(argv)
+ 
+     if not args.input.exists():
+@@ -76,7 +119,7 @@ def main(argv=None) -> None:
+     df = pd.read_csv(args.input)
+     print(f"Loaded {len(df)} posts.")
+ 
+-    df = add_predictions(df, batch_size=args.batch_size)
++    df = add_predictions(df, batch_size=args.batch_size, backend=args.backend)
+ 
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     df.to_csv(args.output, index=False)
+diff --git a/scripts/train_sentiment.py b/scripts/train_sentiment.py
+index 808a84cf..602d816e 100644
+--- a/scripts/train_sentiment.py
++++ b/scripts/train_sentiment.py
+@@ -5,6 +5,8 @@
+ Input : raw_data/processed/train.csv, test.csv   (from scripts/prepare_dataset.py)
+ Output: models/baseline/model.joblib              the fitted TF-IDF + Logistic Regression pipeline
+         models/baseline/metrics.json              accuracy / F1 on the held-out test split
++        models/baseline/run_metadata.json         code version, libraries, settings, data hashes
++        models/registry.jsonl                     one line appended per training run
+ 
+ The model is fitted on train.csv ONLY; test.csv is used once, for metrics.
+ Then run scripts/evaluate_baseline.py for the TweetEval (out-of-domain) check.
+@@ -34,6 +36,7 @@ from bparadigm.baseline import (  # noqa: E402
+     train_baseline,
+ )
+ from bparadigm.paths import BASELINE_METRICS, BASELINE_MODEL, TEST_CSV, TRAIN_CSV  # noqa: E402
++from bparadigm.run_metadata import describe_dataset, record_training_run, utc_now  # noqa: E402
+ 
+ PROBES = [  # notebook 03's sanity check
+     ("absolutely the worst service I have ever had", 0),
+@@ -52,6 +55,7 @@ def main(argv=None) -> None:
+         if not path.exists():
+             raise SystemExit(f"Missing {path}. Run: python scripts/prepare_dataset.py")
+ 
++    started_at = utc_now()
+     train = pd.read_csv(args.train, encoding="utf-8")
+     test = pd.read_csv(args.test, encoding="utf-8")
+     print(f"train {train.shape}  test {test.shape}")
+@@ -79,6 +83,27 @@ def main(argv=None) -> None:
+     print(f"\nTest-set metrics -> {metrics_path}")
+     print("\n".join(compare(metrics, REFERENCE_METRICS)))
+ 
++    tfidf, clf = pipe.named_steps["tfidf"], pipe.named_steps["clf"]
++    record_training_run(
++        model_name="sentiment-baseline",
++        model_type="tfidf-logistic-regression",
++        model_dir=args.model,
++        model_config={
++            "tfidf": {k: tfidf.get_params()[k] for k in
++                      ("ngram_range", "min_df", "max_df", "sublinear_tf")},
++            "logistic_regression": {k: clf.get_params()[k] for k in
++                                    ("max_iter", "class_weight", "C", "solver")},
++            "labels": {"0": "Negative", "1": "Positive"},
++            "vocabulary_size": vocab,
++        },
++        training_settings={"fit_on": "train split only", "text_cleaning": "bparadigm.sentiment.clean_text"},
++        datasets=[describe_dataset(args.train, "train", len(train)),
++                  describe_dataset(args.test, "evaluation", len(test))],
++        started_at=started_at,
++        finished_at=utc_now(),
++        metrics=metrics,
++    )
++
+     positive, negative = top_features(pipe)
+     print("\nmost POSITIVE:", ", ".join(positive))
+     print("most NEGATIVE:", ", ".join(negative))
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 87fd9f33..da9e66b9 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -35,6 +35,16 @@ TRAIN_TEXTS = [
+ TRAIN_LABELS = [1, 1, 1, 1, 0, 0, 0, 0]
+ 
+ 
++@pytest.fixture(autouse=True)
++def isolated_model_registry(tmp_path, monkeypatch):
++    """Training code called by tests must never append to models/registry.jsonl."""
++    import bparadigm.run_metadata as run_metadata
++
++    registry = tmp_path / "registry.jsonl"
++    monkeypatch.setattr(run_metadata, "REGISTRY_PATH", registry)
++    return registry
++
++
+ @pytest.fixture
+ def baseline_pipeline():
+     pipe = Pipeline([
+@@ -132,3 +142,48 @@ def route_api_client_to_app(monkeypatch):
+ 
+     monkeypatch.setattr(api_client.httpx, "request", fake_request)
+     return sent
++
++
++def _tiny_tokenizer(words):
++    transformers = pytest.importorskip("transformers")
++    from tokenizers import Tokenizer, models, pre_tokenizers, processors
++
++    vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
++    for word in words:
++        vocab.setdefault(word, len(vocab))
++    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
++    tok.pre_tokenizer = pre_tokenizers.Whitespace()
++    tok.post_processor = processors.TemplateProcessing(
++        single="<s> $A </s>", special_tokens=[("<s>", 1), ("</s>", 2)],
++    )
++    fast = transformers.PreTrainedTokenizerFast(
++        tokenizer_object=tok, pad_token="<pad>", bos_token="<s>", eos_token="</s>",
++        unk_token="<unk>", model_max_length=64,
++    )
++    return fast, len(vocab)
++
++
++@pytest.fixture
++def tiny_model_loader():
++    """model_loader(base_model, id2label) -> fresh tiny RoBERTa + word-level tokenizer.
++
++    Replaces the Hugging Face download in training code: no network, no
++    large files. Verifies wiring only, not model quality.
++    """
++    pytest.importorskip("torch")
++    transformers = pytest.importorskip("transformers")
++    words = ("great phone love good excellent amazing terrible awful bad hate refund "
++             "delivery battery camera price design support service screen").split()
++
++    def loader(_base_model, id2label):
++        tokenizer, vocab_size = _tiny_tokenizer(words)
++        config = transformers.RobertaConfig(
++            vocab_size=vocab_size + 4, hidden_size=16, num_hidden_layers=1,
++            num_attention_heads=2, intermediate_size=32, max_position_embeddings=140,
++            num_labels=len(id2label), pad_token_id=0,
++            id2label={int(k): v for k, v in id2label.items()},
++            label2id={v: int(k) for k, v in id2label.items()},
++        )
++        return transformers.RobertaForSequenceClassification(config), tokenizer
++
++    return loader
+diff --git a/tests/test_api.py b/tests/test_api.py
+index 01bcfb47..01c47472 100644
+--- a/tests/test_api.py
++++ b/tests/test_api.py
+@@ -25,7 +25,9 @@ def test_health_reports_missing_model(client, no_baseline_model):
+ 
+ def test_health_reports_loaded_model(client, baseline_model):
+     model = client.get("/health").json()["models"][0]
+-    assert model == {"name": "sentiment", "loaded": True, "version": "sentiment-baseline", "error": None}
++    # version_id comes from run_metadata.json beside the model (None when absent)
++    assert model == {"name": "sentiment", "loaded": True, "version": "sentiment-baseline",
++                     "error": None, "version_id": model["version_id"]}
+ 
+ 
+ def test_predict(client, baseline_model):
+diff --git a/tests/test_scripts.py b/tests/test_scripts.py
+index 39fac4c0..00d1fe9d 100644
+--- a/tests/test_scripts.py
++++ b/tests/test_scripts.py
+@@ -75,3 +75,19 @@ def test_predict_adds_aligned_columns(transformer_module, tmp_path):
+     df.to_csv(src, index=False)
+     pred.main(["--input", str(src), "--output", str(dst), "--batch-size", "2"])
+     assert len(pd.read_csv(dst)) == 3
++
++
++def test_predict_baseline_backend(baseline_model):
++    pred = _load("predict")
++    out = pred.add_predictions(pd.DataFrame({"text": ["great phone love it", "awful battery hate it"]}),
++                               batch_size=1, backend="baseline")
++    assert out["sentiment"].tolist() == ["positive", "negative"]
++
++
++def test_predict_roberta_backend_without_model_exits(tmp_path, monkeypatch):
++    from bparadigm.config.settings import get_settings
++
++    pytest.importorskip("transformers")
++    monkeypatch.setattr(get_settings(), "model_roberta_path", str(tmp_path / "none"))
++    with pytest.raises(SystemExit, match="train_roberta"):
++        _load("predict").add_predictions(pd.DataFrame({"text": ["x"]}), backend="roberta")

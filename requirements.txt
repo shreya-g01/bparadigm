@@ -22,3 +22,6 @@ emoji
 
 # Dataset archive formats
 zstandard
+
+# Progress bars (reddit_loader, scripts/predict.py)
+tqdm

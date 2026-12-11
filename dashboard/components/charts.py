@@ -64,9 +64,11 @@ def sentiment_trend(df: pd.DataFrame) -> go.Figure:
     return _finish(fig, 315)
 
 
-def topic_breakdown(df: pd.DataFrame) -> go.Figure:
+def topic_breakdown(df: pd.DataFrame, top_n: int = 12) -> go.Figure:
+    """Horizontal stacked bars for the ``top_n`` largest topics."""
+    topics = df["topic"].value_counts().head(top_n).index.tolist()
+    df = df[df["topic"].isin(topics)]
     grouped = df.groupby(["topic", "sentiment"]).size().rename("reviews").reset_index()
-    topics = df["topic"].value_counts().index.tolist()
     fig = px.bar(
         grouped,
         x="reviews",
@@ -77,4 +79,7 @@ def topic_breakdown(df: pd.DataFrame) -> go.Figure:
         color_discrete_map={"Positive": SKY, "Negative": BRONZE, "Unknown": MUTED},
     )
     fig.update_layout(barmode="stack", showlegend=False)
-    return _finish(fig, 320)
+    fig = _finish(fig, max(320, 28 * len(topics) + 60))
+    fig.update_xaxes(rangemode="tozero", title_text="posts")
+    fig.update_yaxes(title_text=None)
+    return fig

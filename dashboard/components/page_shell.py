@@ -114,6 +114,17 @@ def configure_page(title: str) -> None:
     )
     st.markdown(PAGE_CSS, unsafe_allow_html=True)
     st.title(title)
+    if _data_mode() == "demo":
+        st.warning(
+            "Demo dataset active: the processed research data "
+            "(raw_data/processed/reddit_enriched.csv) was not found. "
+            "Figures on this page are illustrative, not research findings."
+        )
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _data_mode() -> str:
+    return load_dashboard_data().mode
 
 
 @st.cache_data(ttl=60)

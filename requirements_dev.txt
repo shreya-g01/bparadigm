@@ -1,0 +1,7 @@
+# Development & testing: everything in requirements.txt plus test/lint tools
+# and the Jupyter kernel VS Code needs to run the notebooks.
+-r requirements.txt
+pytest
+ruff
+ipykernel
+pytest-cov

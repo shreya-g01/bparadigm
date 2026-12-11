@@ -15,12 +15,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bparadigm.config.settings import get_settings  # noqa: E402
 from dashboard.components.charts import sentiment_donut, sentiment_trend, topic_breakdown  # noqa: E402
-from dashboard.components.data import load_dashboard_data, load_recent_voice  # noqa: E402
+from dashboard.components.data import UNNAMED_TOPICS, load_dashboard_data, load_recent_voice  # noqa: E402
+
+MIN_SIGNAL_POSTS = 20
 from dashboard.components.api_client import (  # noqa: E402
     DashboardAPIError,
     analyze_dataframe,
     analyze_review,
-    get_model_health,
+    check_api_status,
 )
 
 st.set_page_config(page_title="BrandParadigm | Intelligence", page_icon="◈", layout="wide")
@@ -75,6 +77,12 @@ def get_recent_voice():
     return load_recent_voice()
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def get_api_status():
+    # Short timeout: never hold up the page while a free-tier API wakes up.
+    return check_api_status(timeout=3)
+
+
 data = get_data()
 reviews = data.reviews
 recent_voice = get_recent_voice()
@@ -106,9 +114,17 @@ with st.sidebar:
     st.caption(f"API · {settings.dashboard_api_base_url}")
     st.divider()
     st.caption("MODEL STATUS")
-    sentiment_ready = Path(settings.model_sentiment_path).exists()
+    # The sentiment model runs on the API, so ask the API (not this machine).
+    api_status = get_api_status()
+    sentiment_label = {
+        "ready": "ready (API)",
+        "model_unavailable": "artifact pending on API",
+        "waking": "API waking up",
+        "invalid": "API URL misconfigured",
+    }.get(api_status.state, "API unreachable")
+    sentiment_ready = api_status.state == "ready"
     topic_ready = Path(settings.model_topic_model_path).exists()
-    st.caption(f"{'●' if sentiment_ready else '○'} Sentiment model · {'ready' if sentiment_ready else 'artifact pending'}")
+    st.caption(f"{'●' if sentiment_ready else '○'} Sentiment model · {sentiment_label}")
     st.caption(f"{'●' if topic_ready else '○'} Topic model · {'ready' if topic_ready else 'phase pending'}")
 
 filtered = reviews.copy()
@@ -129,16 +145,14 @@ st.markdown(
 
 with st.expander("Live model analysis", expanded=False):
     if st.button("Check API and model status"):
-        try:
-            health = get_model_health()
-            for model in health.get("models", []):
-                icon = "🟢" if model["loaded"] else "⚪"
-                st.caption(
-                    f"{icon} {model['name'].title()}: "
-                    f"{model.get('version') or model.get('error')}"
-                )
-        except DashboardAPIError as exc:
-            st.info(f"Start the API to enable live analysis. {exc}")
+        get_api_status.clear()
+        status = check_api_status()
+        if status.state == "ready":
+            st.caption(f"🟢 {status.message}")
+        elif status.state == "model_unavailable":
+            st.warning(status.message)
+        else:
+            st.info(f"Live analysis is unavailable. {status.message}")
 
     with st.form("live-review"):
         live_text = st.text_area("Customer review")
@@ -165,9 +179,11 @@ with st.expander("Live model analysis", expanded=False):
         try:
             st.session_state["live_results"] = analyze_dataframe(pd.read_csv(upload))
         except (DashboardAPIError, ValueError) as exc:
+            st.session_state.pop("live_results", None)
             st.error(str(exc))
     if "live_results" in st.session_state:
         live_results = st.session_state["live_results"]
+        st.caption("Live analysis of your upload — not part of the research dataset above.")
         st.dataframe(live_results, use_container_width=True)
         st.download_button(
             "Download analyzed CSV",
@@ -201,12 +217,18 @@ with topics_col, st.container(border=True):
 with insights_col, st.container(border=True):
     st.markdown('<div class="section-title">Signals to watch</div><div class="section-sub">Generated from the current view</div>', unsafe_allow_html=True)
     if total:
-        stats = filtered.assign(negative=filtered["sentiment"].eq("Negative")).groupby("topic").agg(volume=("text", "size"), negative_rate=("negative", "mean"))
-        risk = stats.sort_values(["negative_rate", "volume"], ascending=False).iloc[0]
-        strengths = filtered[filtered["sentiment"] == "Positive"]["topic"].value_counts()
+        # Signals only consider named topics with enough posts to be meaningful.
+        named = filtered[~filtered["topic"].isin(UNNAMED_TOPICS)]
+        stats = named.assign(negative=named["sentiment"].eq("Negative")).groupby("topic").agg(volume=("text", "size"), negative_rate=("negative", "mean"))
+        stats = stats[stats["volume"] >= min(MIN_SIGNAL_POSTS, max(1, len(named) // 20))]
+        strengths = named[named["sentiment"] == "Positive"]["topic"].value_counts()
         strength = strengths.index[0] if not strengths.empty else "No positive topic yet"
-        st.markdown(f'<div class="insight"><small>Priority risk</small><p><b>{risk.name}</b> has a {risk.negative_rate:.0%} negative share across {int(risk.volume)} mentions.</p></div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="insight"><small>Brand strength</small><p><b>{strength}</b> generates the most positive conversation in this view.</p></div>', unsafe_allow_html=True)
+        if stats.empty:
+            st.info("Not enough posts in named topics for this view.")
+        else:
+            risk = stats.sort_values(["negative_rate", "volume"], ascending=False).iloc[0]
+            st.markdown(f'<div class="insight"><small>Priority risk</small><p><b>{escape(str(risk.name))}</b> has a {risk.negative_rate:.0%} negative share across {int(risk.volume)} mentions.</p></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="insight"><small>Brand strength</small><p><b>{escape(str(strength))}</b> generates the most positive conversation in this view.</p></div>', unsafe_allow_html=True)
     else:
         st.info("No reviews match the selected filters.")
 
@@ -229,4 +251,7 @@ with st.container(border=True):
             unsafe_allow_html=True,
         )
 
-st.caption("BrandParadigm · Binary RoBERTa sentiment · Topic discovery and classifier status shown when artifacts are available")
+st.caption(
+    "BrandParadigm · Research data: fine-tuned MiniLM transformer sentiment with BERTopic topics · "
+    "Live analysis: TF-IDF + logistic regression baseline"
+)

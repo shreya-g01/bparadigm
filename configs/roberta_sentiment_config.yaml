@@ -1,0 +1,53 @@
+# RoBERTa binary sentiment model (Model 1 of the original design).
+# Used by scripts/train_roberta.py and scripts/evaluate_roberta.py.
+#
+# Data: the project's Amazon split (raw_data/processed/train.csv / test.csv),
+# the same data the baseline and MiniLM models were trained and tested on,
+# so the three models can be compared directly. TweetEval is evaluation-only.
+# Labels: 0 = Negative, 1 = Positive.
+
+model:
+  # ~500 MB download on first use. A local folder path also works.
+  base_model: cardiffnlp/twitter-roberta-base-sentiment
+  max_seq_length: 128
+
+training:
+  output_dir: models/sentiment_roberta
+  seed: 42
+  eval_strategy: epoch
+  save_strategy: epoch
+  load_best_model_at_end: true
+  metric_for_best_model: f1
+  greater_is_better: true
+  # keeps the newest checkpoint plus the best one under output_dir/checkpoints/
+  save_total_limit: 2
+  profiles:
+    # Fast correctness check (~minutes on CPU once the base model is cached).
+    # NOT a usable model: 200 training rows, 1 epoch.
+    smoke_test:
+      train_sample_size: 200
+      eval_sample_size: 50
+      num_train_epochs: 1
+      per_device_train_batch_size: 8
+      per_device_eval_batch_size: 8
+      learning_rate: 5.0e-5
+      weight_decay: 0.01
+      warmup_ratio: 0.06
+      early_stopping_patience: 1
+      logging_steps: 5
+    # Real training run on the full split. Intended for a GPU; on a laptop
+    # CPU expect several hours.
+    full:
+      train_sample_size: null
+      eval_sample_size: null
+      num_train_epochs: 3
+      per_device_train_batch_size: 16
+      per_device_eval_batch_size: 32
+      learning_rate: 2.0e-5
+      weight_decay: 0.01
+      warmup_ratio: 0.06
+      early_stopping_patience: 2
+      logging_steps: 50
+
+evaluation:
+  batch_size: 32

@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# Streamlit only puts dashboard/ on sys.path. Add the repo root so this page
+# also works when it is opened directly (fresh server, refresh, shared link).
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import pandas as pd
 import streamlit as st
 
-from dashboard.components.api_client import (
+from dashboard.components.api_client import (  # noqa: E402
     API_BASE_URL,
     DashboardAPIError,
+    MAX_CSV_ROWS,
     analyze_dataframe,
     analyze_review,
-    get_model_health,
+    check_api_status,
 )
-from dashboard.components.page_shell import configure_page
+from dashboard.components.page_shell import configure_page  # noqa: E402
 
 
 configure_page("Live Analysis")
@@ -30,26 +40,19 @@ with service_col:
     st.caption(f"Connected service: {API_BASE_URL}")
 
 if check_connection:
-    try:
-        with st.spinner("Checking the deployed model..."):
-            health = get_model_health()
+    with st.spinner("Checking the deployed model..."):
+        status = check_api_status()
 
-        models = health.get("models", [])
-        model = models[0] if models else {}
-
-        if model.get("loaded", False):
-            st.success(
-                "Sentiment model online"
-                f" · {model.get('version', 'sentiment-baseline')}"
-            )
-        else:
-            st.warning(
-                model.get("error")
-                or "The service responded, but the model is unavailable."
-            )
-
-    except DashboardAPIError as exc:
-        st.warning(f"Could not reach the sentiment service: {exc}")
+    if status.state == "ready":
+        st.success(status.message)
+    elif status.state == "model_unavailable":
+        st.warning(status.message)
+    elif status.state == "waking":
+        st.info(status.message)
+    elif status.state == "invalid":
+        st.error(status.message)
+    else:
+        st.warning(f"Could not reach the sentiment service: {status.message}")
 
 
 with st.container(border=True):
@@ -145,7 +148,8 @@ with st.container(border=True):
     st.subheader("Analyze a CSV")
     st.caption(
         "Upload a CSV containing a text column. "
-        "Brand, product, source, and date are optional."
+        "Brand, product, source, and date are optional. "
+        f"Up to {MAX_CSV_ROWS:,} rows per file."
     )
 
     uploaded_file = st.file_uploader(
@@ -183,6 +187,8 @@ with st.container(border=True):
                     )
 
                 except (DashboardAPIError, ValueError) as exc:
+                    # Never leave an earlier upload's results on screen.
+                    st.session_state.pop("live_results", None)
                     st.warning(f"CSV analysis failed: {exc}")
 
 
@@ -191,6 +197,12 @@ if "live_results" in st.session_state:
 
     with st.container(border=True):
         st.subheader("Analysis results")
+        model_versions = sorted(set(results.get("model_version", pd.Series(dtype=str)).dropna()))
+        st.caption(
+            "Live analysis of your upload — not part of the research dataset."
+            + (f" Model: {', '.join(model_versions)}." if model_versions else "")
+            + (" Rows with empty text are marked Unknown." if (results.get("sentiment") == "Unknown").any() else "")
+        )
         st.dataframe(
             results,
             hide_index=True,

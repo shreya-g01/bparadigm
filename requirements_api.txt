@@ -1,0 +1,15 @@
+# Runtime dependencies of the FastAPI backend only (used by the Dockerfile /
+# Render). Keep pins identical to requirements.txt: the baseline model is a
+# pickled scikit-learn pipeline and must be loaded with the versions it was
+# trained with. torch/transformers/BERTopic are NOT needed by the API.
+numpy==2.2.6
+pandas==2.3.3
+scikit-learn==1.7.2
+joblib==1.5.3
+
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+python-dotenv
+httpx

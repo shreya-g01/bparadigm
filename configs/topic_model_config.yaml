@@ -1,0 +1,12 @@
+# BERTopic settings used by scripts/run_topic_discovery.py.
+# Values are those of notebooks/08_topic_modelling.ipynb (cells 8-9).
+embedding_model: all-MiniLM-L6-v2   # Sentence-Transformers; ~90 MB download on first use
+umap_n_neighbors: 15
+umap_n_components: 5
+umap_min_dist: 0.0
+umap_metric: cosine
+random_state: 42
+vectorizer_stop_words: english
+vectorizer_min_df: 3
+vectorizer_ngram_range: [1, 2]
+min_topic_size: 15

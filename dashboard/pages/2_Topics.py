@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# Streamlit only puts dashboard/ on sys.path. Add the repo root so this page
+# also works when it is opened directly (fresh server, refresh, shared link).
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import plotly.express as px
 import streamlit as st
 
-from dashboard.components.page_shell import (
-    BRONZE,
+from dashboard.components.page_shell import (  # noqa: E402
     CHART_CONFIG,
     SKY,
     configure_page,
@@ -30,12 +38,20 @@ topic_summary = (
     .sort_values("mentions", ascending=False)
 )
 
-top_n = st.slider(
-    "Topics to display",
-    min_value=5,
-    max_value=min(25, max(5, len(topic_summary))),
-    value=min(12, max(5, len(topic_summary))),
-)
+if topic_summary.empty:
+    st.info("No topic data available yet.")
+    st.stop()
+
+if len(topic_summary) > 5:
+    top_n = st.slider(
+        "Topics to display",
+        min_value=5,
+        max_value=min(25, len(topic_summary)),
+        value=min(12, len(topic_summary)),
+    )
+else:
+    # st.slider rejects min_value == max_value; show every topic instead.
+    top_n = len(topic_summary)
 
 top_topics = (
     topic_summary

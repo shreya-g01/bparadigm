@@ -29,6 +29,8 @@ from tqdm import tqdm
 
 DEFAULT_SAMPLE_SIZE = 20_000
 
+ZSTD_MAX_WINDOW_SIZE = 2**31
+
 TARGET_SUBREDDITS = {
     "apple",
     "android",
@@ -65,38 +67,34 @@ def reddit_stream(input_file: Path) -> Generator[dict, None, None]:
 
     with open(input_file, "rb") as file:
 
-        decompressor = zstd.ZstdDecompressor()
+        # Pushshift/Arctic-Shift dumps are compressed with a long-distance
+        # window (up to 2 GiB). Without raising max_window_size, zstandard
+        # fails with "Frame requires too much memory for decoding".
+        decompressor = zstd.ZstdDecompressor(max_window_size=ZSTD_MAX_WINDOW_SIZE)
 
         with decompressor.stream_reader(file) as reader:
 
+            # errors="replace": one bad byte sequence must not abort a
+            # multi-GB scan with UnicodeDecodeError.
             text_stream = io.TextIOWrapper(
                 reader,
-                encoding="utf-8"
+                encoding="utf-8",
+                errors="replace",
             )
 
             for line in text_stream:
 
-                try:
-
-                    yield json.loads(line)
-
-                except json.JSONDecodeError:
-
+                if not line.strip():
                     continue
 
-from pathlib import Path
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
-from bparadigm.reddit_loader import reddit_stream
-
-INPUT_FILE = Path("../raw_data/reddit/RS_2019-04.zst")
-
-stream = reddit_stream(INPUT_FILE)
-
-first_post = next(stream)
-
-print(type(first_post))
-print(first_post["subreddit"])
-print(first_post["title"])
+                # Malformed lines can decode to lists/strings/numbers.
+                if isinstance(record, dict):
+                    yield record
 
 def filter_post(
     post: dict,
@@ -121,21 +119,42 @@ def filter_post(
         Returns None if the post should be discarded.
     """
 
-    subreddit = post.get("subreddit", "").lower()
+    if not isinstance(post, dict):
+        return None
+
+    subreddit = _as_text(post.get("subreddit")).lower()
 
     if subreddit not in target_subreddits:
         return None
 
-    title = str(post.get("title", "")).strip()
-    selftext = str(post.get("selftext", "")).strip()
+    title = _as_text(post.get("title"))
+    selftext = _as_text(post.get("selftext"))
 
     return {
         "title": title,
         "selftext": selftext,
+        # Same construction as notebook 07 / scripts/run_preprocessing.py.
+        "text": f"{title} {selftext}".strip(),
         "subreddit": subreddit,
-        "score": post.get("score", 0),
+        "score": _as_int(post.get("score"), default=0),
         "created_utc": post.get("created_utc"),
     }
+
+
+def _as_text(value) -> str:
+    """Coerce a JSON field to stripped text; None/missing becomes ''."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_reddit_dataset(
     input_file: Path,
     sample_size: int = DEFAULT_SAMPLE_SIZE,

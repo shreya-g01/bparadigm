@@ -1,27 +1,33 @@
-# TODO: select a base image
-# Tip: start with a full base image, and then see if you can optimize with
-#      a slim or tensorflow base
+# API image: serves the baseline sentiment model with FastAPI.
+# Used by Render (render.yaml) and for local container runs.
+FROM python:3.10.6-slim
 
-#      Standard version
-FROM python:3.10.6
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Install requirements
-COPY requirements.txt requirements.txt
-RUN pip install --no-cache-dir --upgrade pip
-RUN pip install --no-cache-dir -r requirements.txt
+WORKDIR /app
 
-# Copy our code
-COPY bparadigm /bparadigm
-COPY api /api
-COPY models /models
+# API-only dependencies (no Streamlit, torch or BERTopic). Installed before
+# the code is copied so this layer is cached across code changes.
+COPY requirements_api.txt requirements_api.txt
+# Upgrading setuptools clears known CVEs in the version bundled with 3.10.6.
+RUN pip install --upgrade pip setuptools && pip install -r requirements_api.txt
 
-# Make directories that we need, but that are not included in the COPY
-# RUN mkdir /raw_data
+# Code (filtered by .dockerignore). models/ is copied only if it exists in the
+# build context; in production the model is downloaded at startup from
+# BASELINE_MODEL_URL instead (see bparadigm/model_store.py).
+COPY . .
 
+# Run as an unprivileged user; it owns models/ so a startup download can write.
+RUN useradd --create-home --uid 10001 appuser \
+ && mkdir -p /app/models/baseline \
+ && chown -R appuser /app/models
+USER appuser
 
-# COPY credentials.json credentials.json
-
-# TODO: to speed up, you can load your model from MLFlow or Google Cloud Storage at startup using
-# RUN python -c 'replace_this_with_the_commands_you_need_to_run_to_load_the_model'
-
-CMD uvicorn api.fast:app --host 0.0.0.0 --port $PORT
+EXPOSE 8000
+# Render sets PORT (default 10000); locally it falls back to 8000.
+# One worker fits a 512 MB instance; --proxy-headers because TLS ends at
+# the platform's proxy.
+CMD ["sh", "-c", "exec uvicorn api.fast:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips='*' --timeout-keep-alive 30"]

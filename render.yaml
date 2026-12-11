@@ -1,0 +1,30 @@
+# Render Blueprint for the BrandParadigm API (FastAPI, Docker).
+# Render dashboard -> New -> Blueprint -> select this repository.
+# Secrets marked `sync: false` are asked for once, when the Blueprint is created.
+services:
+  - type: web
+    name: bparadigm-api
+    runtime: docker
+    plan: free                 # 512 MB RAM / 0.1 CPU; sleeps after 15 min idle
+    region: frankfurt          # closest Render region to India/Europe; change before first deploy
+    branch: master
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    buildFilter:
+      paths:
+        - api/**
+        - bparadigm/**
+        - Dockerfile
+        - requirements_api.txt
+        - render.yaml
+    envVars:
+      - key: LOG_LEVEL
+        value: INFO
+      - key: BASELINE_MODEL_URL       # https URL of model.joblib (e.g. Hugging Face resolve URL)
+        sync: false
+      - key: BASELINE_MODEL_SHA256    # sha256sum of model.joblib
+        sync: false
+      - key: HF_TOKEN                 # only for a private Hugging Face repo
+        sync: false
